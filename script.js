@@ -1,702 +1,63 @@
 "use strict";
 
-const els = {
-  form: document.getElementById("search-form"),
-  input: document.getElementById("place-input"),
-  btn: document.getElementById("search-btn"),
-  clearBtn: document.getElementById("clear-input"),
-  candidates: document.getElementById("candidates"),
-  status: document.getElementById("status"),
-  results: document.getElementById("results"),
-  owmKey: document.getElementById("owm-key"),
-  fileHint: document.getElementById("file-protocol-hint"),
-  toolbar: document.getElementById("toolbar"),
-  viewToggle: document.getElementById("view-toggle"),
-  navPrev: document.getElementById("nav-prev"),
-  navNext: document.getElementById("nav-next"),
-  navLabel: document.getElementById("date-nav-label"),
-};
+/* =========================================================================
+   天気予報 比較アプリ
 
-els.input.addEventListener("input", () => {
-  els.clearBtn.classList.toggle("hidden", els.input.value.length === 0);
-});
-els.clearBtn.addEventListener("click", () => {
-  els.input.value = "";
-  els.clearBtn.classList.add("hidden");
-  els.candidates.classList.add("hidden");
-  els.input.setAttribute("aria-expanded", "false");
-  els.input.focus();
-});
+   構成: index.html / style.css / script.js の3ファイル。ビルドなし。
+   <script> は非module（file:// 直開きを壊さないため）。top-level await 不可。
 
-if (location.protocol === "file:") {
-  els.fileHint.classList.remove("hidden");
-}
+   描画の原則:
+     - 検索フォームは index.html の静的 DOM。render() は絶対に作り直さない。
+       作り直すと IME 変換中に <input> が破棄され、日本語の地名を確定できない。
+     - それ以外は state → innerHTML。ただし更新はブロック単位に分ける。
+   ========================================================================= */
 
-const OWM_KEY_STORAGE = "weatherCompare.owmKey";
-els.owmKey.value = localStorage.getItem(OWM_KEY_STORAGE) || "";
-els.owmKey.addEventListener("change", () => {
-  localStorage.setItem(OWM_KEY_STORAGE, els.owmKey.value.trim());
-});
+/* ---------------------------------------------------------------- 定数 */
 
-let jmaAreaCache = null;
-let currentView = "daily";
-let lastOpenMeteoData = null;
-let lastOwmData = null;
-
-// 検索のたびに増分するトークン。非同期処理の完了時にこれと照合し、
-// 新しい検索で上書きされた古い検索結果を書き込まないようにする。
-let requestToken = 0;
-
-function escapeHtml(str) {
-  return String(str).replace(/[&<>"']/g, (c) => (
-    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
-  ));
-}
-
-const DAILY_PAGE_SIZE = 6;
-let dayOffset = 0; // in days, steps of DAILY_PAGE_SIZE (daily view)
-let hourOffset = 0; // in days, steps of 1 day = 24h (hourly view)
-
-const viewButtons = els.viewToggle.querySelectorAll(".view-btn");
-viewButtons.forEach((btn) => {
-  btn.addEventListener("click", () => {
-    if (btn.dataset.view === currentView) return;
-    currentView = btn.dataset.view;
-    viewButtons.forEach((b) => {
-      b.classList.toggle("active", b === btn);
-      b.setAttribute("aria-pressed", String(b === btn));
-    });
-    renderOpenMeteoView();
-    renderOwmView();
-  });
-});
-
-els.navPrev.addEventListener("click", () => {
-  if (currentView === "daily") dayOffset = Math.max(0, dayOffset - DAILY_PAGE_SIZE);
-  else hourOffset = Math.max(0, hourOffset - 1);
-  renderOpenMeteoView();
-  renderOwmView();
-});
-
-els.navNext.addEventListener("click", () => {
-  if (currentView === "daily") dayOffset += DAILY_PAGE_SIZE;
-  else hourOffset += 1;
-  renderOpenMeteoView();
-  renderOwmView();
-});
-
-const WEATHER_CODE_MAP = {
-  0: ["☀️", "快晴"], 1: ["🌤️", "晴れ"], 2: ["⛅", "薄曇り"], 3: ["☁️", "曇り"],
-  45: ["🌫️", "霧"], 48: ["🌫️", "霧氷"],
-  51: ["🌦️", "小雨(霧雨)"], 53: ["🌦️", "霧雨"], 55: ["🌧️", "強い霧雨"],
-  56: ["🌧️", "着氷性霧雨"], 57: ["🌧️", "強い着氷性霧雨"],
-  61: ["🌧️", "小雨"], 63: ["🌧️", "雨"], 65: ["🌧️", "強い雨"],
-  66: ["🌧️", "着氷性の雨"], 67: ["🌧️", "強い着氷性の雨"],
-  71: ["🌨️", "小雪"], 73: ["🌨️", "雪"], 75: ["❄️", "大雪"], 77: ["❄️", "霧雪"],
-  80: ["🌦️", "にわか雨"], 81: ["🌧️", "強いにわか雨"], 82: ["⛈️", "非常に強いにわか雨"],
-  85: ["🌨️", "にわか雪"], 86: ["❄️", "強いにわか雪"],
-  95: ["⛈️", "雷雨"], 96: ["⛈️", "雷雨(ひょう)"], 99: ["⛈️", "激しい雷雨(ひょう)"],
-};
-
-function weatherCodeInfo(code) {
-  return WEATHER_CODE_MAP[code] || ["❔", `コード${code}`];
-}
-
-function formatDayLabel(dateStr, index) {
-  const d = new Date(dateStr + "T00:00:00");
-  if (index === 0) return "今日";
-  if (index === 1) return "明日";
-  return `${d.getMonth() + 1}/${d.getDate()}`;
-}
-
-const WEEKDAY_JA = ["日", "月", "火", "水", "木", "金", "土"];
-
-function formatShortDate(iso) {
-  const d = new Date(iso.length <= 10 ? iso + "T00:00:00" : iso);
-  return `${d.getMonth() + 1}/${d.getDate()}(${WEEKDAY_JA[d.getDay()]})`;
-}
-
-function average(arr) {
-  const vals = (arr || []).filter((v) => v !== undefined && v !== null && !Number.isNaN(v));
-  if (!vals.length) return null;
-  return vals.reduce((a, b) => a + b, 0) / vals.length;
-}
-
-function setStatus(message, type) {
-  els.status.textContent = message;
-  els.status.className = "status" + (type ? ` ${type}` : "");
-  if (!message) els.status.classList.add("hidden");
-  else els.status.classList.remove("hidden");
-}
-
-function clearResults() {
-  els.results.innerHTML = "";
-}
-
-const SKELETON_HTML = [0, 1, 2]
-  .map((i) => `<div class="skeleton-row" style="--i:${i}"></div>`)
-  .join("");
-
-function createCardShell(id, icon, title, url, extraClass, badgeVariant = "neutral") {
-  const card = document.createElement("section");
-  card.className = "card" + (extraClass ? ` ${extraClass}` : "");
-  card.id = id;
-  const titleHtml = url
-    ? `<a href="${url}" target="_blank" rel="noopener noreferrer">${title}</a>`
-    : title;
-  card.innerHTML =
-    `<h3><span class="icon-badge badge-${badgeVariant}" aria-hidden="true">${icon}</span><span class="card-title">${titleHtml}</span></h3>` +
-    `<div class="card-body">${SKELETON_HTML}</div>`;
-  els.results.appendChild(card);
-  return card;
-}
-
-function fillCard(id, bodyHtml) {
-  const card = document.getElementById(id);
-  if (!card) return;
-  const body = card.querySelector(".card-body");
-  body.innerHTML = bodyHtml;
-}
-
-function fillCardError(id, message) {
-  fillCard(id, `<p class="card-error">${message}</p>`);
-}
-
-const NO_DATA_HTML = `<p class="card-error">表示できるデータがありません。</p>`;
-
-function tempExtent(tmax, tmin, startIdx, end) {
-  let lo = Infinity, hi = -Infinity;
-  for (let i = startIdx; i < end; i++) {
-    if (tmin && tmin[i] !== undefined && tmin[i] !== null) lo = Math.min(lo, tmin[i]);
-    if (tmax && tmax[i] !== undefined && tmax[i] !== null) hi = Math.max(hi, tmax[i]);
-  }
-  if (!isFinite(lo) || !isFinite(hi) || hi <= lo) return { lo: 0, hi: 1 };
-  return { lo, hi };
-}
-
-function tempBarHtml(min, max, lo, hi) {
-  if (min === undefined || min === null || max === undefined || max === null) {
-    return `<div class="temp-bar"></div>`;
-  }
-  const span = hi - lo || 1;
-  const left = Math.max(0, Math.min(100, ((min - lo) / span) * 100));
-  const width = Math.max(8, Math.min(100 - left, ((max - min) / span) * 100));
-  return `<div class="temp-bar"><div class="temp-bar-fill" style="left:${left.toFixed(1)}%;width:${width.toFixed(1)}%"></div></div>`;
-}
-
-function miniBarHtml(min, max, lo, hi) {
-  if (min === undefined || min === null || max === undefined || max === null) {
-    return `<div class="mini-bar-track"></div>`;
-  }
-  const span = hi - lo || 1;
-  const left = Math.max(0, Math.min(100, ((min - lo) / span) * 100));
-  const width = Math.max(10, Math.min(100 - left, ((max - min) / span) * 100));
-  return `<div class="mini-bar-track"><div class="mini-bar-fill" style="left:${left.toFixed(1)}%;width:${width.toFixed(1)}%"></div></div>`;
-}
-
-function dailyRowsHtml(dates, codes, tmax, tmin, pop, wind, startIdx = 0, count = 6) {
-  if (!dates || !dates.length) return NO_DATA_HTML;
-  let html = "";
-  const end = Math.min(dates.length, startIdx + count);
-  const { lo, hi } = tempExtent(tmax, tmin, startIdx, end);
-  for (let i = startIdx; i < end; i++) {
-    const [icon, label] = weatherCodeInfo(codes ? codes[i] : undefined);
-    const max = tmax && tmax[i] !== undefined && tmax[i] !== null ? `${Math.round(tmax[i])}°` : "-";
-    const min = tmin && tmin[i] !== undefined && tmin[i] !== null ? `${Math.round(tmin[i])}°` : "-";
-    const popVal = pop && pop[i] !== undefined && pop[i] !== null ? `${Math.round(pop[i])}%` : "";
-    const windVal = wind && wind[i] !== undefined && wind[i] !== null ? `💨${Math.round(wind[i] * 10) / 10}m/s` : "";
-    html += `
-      <div class="day-row" title="${label}">
-        <span class="day-label">${formatDayLabel(dates[i], i)}</span>
-        <span class="day-icon">${icon}</span>
-        <span class="day-temps">
-          <span class="min">${min}</span>
-          ${tempBarHtml(tmin ? tmin[i] : null, tmax ? tmax[i] : null, lo, hi)}
-          <span class="max">${max}</span>
-        </span>
-        <span class="day-pop">${popVal}</span>
-        <span class="day-wind">${windVal}</span>
-      </div>`;
-  }
-  return html || NO_DATA_HTML;
-}
-
-function hourlyRowsHtml(times, codes, temps, pops, winds, offsetHours = 0, limit = 24) {
-  if (!times || !times.length) return NO_DATA_HTML;
-  const now = Date.now();
-  let nowIdx = times.findIndex((t) => new Date(t).getTime() >= now);
-  if (nowIdx === -1) nowIdx = 0;
-  let startIdx = nowIdx + offsetHours;
-  if (startIdx < 0) startIdx = 0;
-  if (startIdx >= times.length) return NO_DATA_HTML;
-  const end = Math.min(times.length, startIdx + limit);
-  let html = "";
-  for (let i = startIdx; i < end; i++) {
-    const [icon, label] = weatherCodeInfo(codes ? codes[i] : undefined);
-    const d = new Date(times[i]);
-    const hourLabel = `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}時`;
-    const temp = temps && temps[i] !== undefined && temps[i] !== null ? `${Math.round(temps[i])}°` : "-";
-    const popVal = pops && pops[i] !== undefined && pops[i] !== null ? `${Math.round(pops[i])}%` : "";
-    const windVal = winds && winds[i] !== undefined && winds[i] !== null ? `💨${Math.round(winds[i] * 10) / 10}m/s` : "";
-    html += `
-      <div class="day-row hour-row" title="${label}">
-        <span class="day-label">${hourLabel}</span>
-        <span class="day-icon">${icon}</span>
-        <span class="day-temps">${temp}</span>
-        <span class="day-pop">${popVal}</span>
-        <span class="day-wind">${windVal}</span>
-      </div>`;
-  }
-  return html || NO_DATA_HTML;
-}
-
-function averageDailyChipsHtml(dates, codes, tmax, tmin, pop, wind, startIdx = 0, count = 6) {
-  if (!dates || !dates.length) return NO_DATA_HTML;
-  let html = "";
-  const end = Math.min(dates.length, startIdx + count);
-  const { lo, hi } = tempExtent(tmax, tmin, startIdx, end);
-  for (let i = startIdx; i < end; i++) {
-    const [icon, label] = weatherCodeInfo(codes ? codes[i] : undefined);
-    const max = tmax && tmax[i] !== undefined && tmax[i] !== null ? `${Math.round(tmax[i])}°` : "-";
-    const min = tmin && tmin[i] !== undefined && tmin[i] !== null ? `${Math.round(tmin[i])}°` : "-";
-    const popVal = pop && pop[i] !== undefined && pop[i] !== null ? `${Math.round(pop[i])}%` : "";
-    const windVal = wind && wind[i] !== undefined && wind[i] !== null ? `💨${Math.round(wind[i] * 10) / 10}m/s` : "";
-    html += `
-      <div class="avg-chip" title="${label}">
-        <div class="avg-day">${formatDayLabel(dates[i], i)}</div>
-        <div class="avg-icon">${icon}</div>
-        <div class="avg-temp"><span class="max">${max}</span><span class="sep">/</span><span class="min">${min}</span></div>
-        ${miniBarHtml(tmin ? tmin[i] : null, tmax ? tmax[i] : null, lo, hi)}
-        <div class="avg-pop">${popVal}</div>
-        <div class="avg-wind">${windVal}</div>
-      </div>`;
-  }
-  return html ? `<div class="avg-grid">${html}</div>` : NO_DATA_HTML;
-}
-
-function averageHourlyChipsHtml(times, codes, temps, pops, winds, offsetHours = 0, limit = 24) {
-  if (!times || !times.length) return NO_DATA_HTML;
-  const now = Date.now();
-  let nowIdx = times.findIndex((t) => new Date(t).getTime() >= now);
-  if (nowIdx === -1) nowIdx = 0;
-  let startIdx = nowIdx + offsetHours;
-  if (startIdx < 0) startIdx = 0;
-  if (startIdx >= times.length) return NO_DATA_HTML;
-  const end = Math.min(times.length, startIdx + limit);
-  let html = "";
-  for (let i = startIdx; i < end; i++) {
-    const [icon] = weatherCodeInfo(codes ? codes[i] : undefined);
-    const d = new Date(times[i]);
-    const hourLabel = `${String(d.getHours()).padStart(2, "0")}時`;
-    const temp = temps && temps[i] !== undefined && temps[i] !== null ? `${Math.round(temps[i])}°` : "-";
-    const popVal = pops && pops[i] !== undefined && pops[i] !== null ? `${Math.round(pops[i])}%` : "";
-    const windVal = winds && winds[i] !== undefined && winds[i] !== null ? `💨${Math.round(winds[i] * 10) / 10}m/s` : "";
-    html += `
-      <div class="avg-chip">
-        <div class="avg-day">${hourLabel}</div>
-        <div class="avg-icon">${icon}</div>
-        <div class="avg-temp">${temp}</div>
-        <div class="avg-pop">${popVal}</div>
-        <div class="avg-wind">${windVal}</div>
-      </div>`;
-  }
-  return html ? `<div class="avg-grid">${html}</div>` : NO_DATA_HTML;
-}
-
-async function geocode(query) {
-  const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=5&accept-language=ja&q=${encodeURIComponent(query)}`;
-  const res = await fetch(url, { headers: { Accept: "application/json" } });
-  if (!res.ok) throw new Error("地名検索に失敗しました");
-  return res.json();
-}
-
-function renderCandidates(list) {
-  if (!list.length) {
-    els.candidates.classList.add("hidden");
-    els.candidates.innerHTML = "";
-    els.input.setAttribute("aria-expanded", "false");
-    return;
-  }
-  els.candidates.innerHTML = list
-    .map(
-      (c, i) =>
-        `<button type="button" class="candidate-item" data-index="${i}">${escapeHtml(c.display_name)}</button>`
-    )
-    .join("");
-  els.candidates.classList.remove("hidden");
-  els.input.setAttribute("aria-expanded", "true");
-  els.candidates.querySelectorAll(".candidate-item").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const loc = list[Number(btn.dataset.index)];
-      els.candidates.classList.add("hidden");
-      els.input.setAttribute("aria-expanded", "false");
-      runComparison(loc);
-    });
-  });
-}
-
-async function fetchOpenMeteoMulti(lat, lon) {
-  const models = ["best_match", "jma_seamless", "ecmwf_ifs025", "gfs_seamless", "icon_seamless"];
-  const url =
-    `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
-    `&daily=weathercode,temperature_2m_max,temperature_2m_min,precipitation_probability_max,windspeed_10m_max` +
-    `&hourly=weathercode,temperature_2m,precipitation_probability,windspeed_10m` +
-    `&timezone=Asia%2FTokyo&forecast_days=16&windspeed_unit=ms&models=${models.join(",")}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error("Open-Meteoの取得に失敗しました");
-  return res.json();
-}
-
-function openMeteoSeries(data, model) {
-  const daily = data.daily;
-  if (!daily) return null;
-  const suffix = `_${model}`;
-  const pick = (base) => daily[`${base}${suffix}`] || daily[base];
-  const codes = pick("weathercode");
-  const tmax = pick("temperature_2m_max");
-  const tmin = pick("temperature_2m_min");
-  const pop = pick("precipitation_probability_max");
-  const wind = pick("windspeed_10m_max");
-  const dates = daily.time;
-  if (!dates || !tmax) return null;
-  return { dates, codes, tmax, tmin, pop, wind };
-}
-
-function openMeteoHourlySeries(data, model) {
-  const hourly = data.hourly;
-  if (!hourly) return null;
-  const suffix = `_${model}`;
-  const pick = (base) => hourly[`${base}${suffix}`] || hourly[base];
-  const codes = pick("weathercode");
-  const temps = pick("temperature_2m");
-  const pops = pick("precipitation_probability");
-  const winds = pick("windspeed_10m");
-  const times = hourly.time;
-  if (!times || !temps) return null;
-  return { times, codes, temps, pops, winds };
-}
-
-function averageDailySeries(seriesList) {
-  const valid = seriesList.filter(Boolean);
-  if (!valid.length) return null;
-  const dates = valid[0].dates;
-  const n = dates.length;
-  const tmax = [], tmin = [], pop = [], wind = [], codes = [];
-  for (let i = 0; i < n; i++) {
-    tmax.push(average(valid.map((s) => s.tmax?.[i])));
-    tmin.push(average(valid.map((s) => s.tmin?.[i])));
-    pop.push(average(valid.map((s) => s.pop?.[i])));
-    wind.push(average(valid.map((s) => s.wind?.[i])));
-    codes.push(valid[0].codes?.[i]);
-  }
-  return { dates, codes, tmax, tmin, pop, wind };
-}
-
-function averageHourlySeries(seriesList) {
-  const valid = seriesList.filter(Boolean);
-  if (!valid.length) return null;
-  const times = valid[0].times;
-  const n = times.length;
-  const temps = [], pops = [], wind = [], codes = [];
-  for (let i = 0; i < n; i++) {
-    temps.push(average(valid.map((s) => s.temps?.[i])));
-    pops.push(average(valid.map((s) => s.pops?.[i])));
-    wind.push(average(valid.map((s) => s.winds?.[i])));
-    codes.push(valid[0].codes?.[i]);
-  }
-  return { times, codes, temps, pops, winds: wind };
-}
-
-const OPEN_METEO_URL = "https://open-meteo.com/";
-
-const OPEN_METEO_SOURCES = [
-  { model: "best_match", icon: "🌐", title: "Open-Meteo（総合）", id: "card-om-best" },
-  { model: "jma_seamless", icon: "🇯🇵", title: "気象庁モデル（JMA / via Open-Meteo）", id: "card-om-jma" },
-  { model: "ecmwf_ifs025", icon: "🇪🇺", title: "ECMWF", id: "card-om-ecmwf" },
-  { model: "gfs_seamless", icon: "🇺🇸", title: "NOAA GFS", id: "card-om-gfs" },
-  { model: "icon_seamless", icon: "🇩🇪", title: "DWD ICON", id: "card-om-icon" },
+// モデル定義はここ1箇所だけ。グラフの線・凡例・ソース別詳細すべてこれを参照する。
+const MODELS = [
+  { key: "best_match",    title: "Open-Meteo（総合）", color: "#2f6fed", w: 3.4, o: 1 },
+  { key: "jma_seamless",  title: "気象庁モデル",       color: "#6f4ff0", w: 2.4, o: 1 },
+  { key: "ecmwf_ifs025",  title: "ECMWF",             color: "#8fa3c4", w: 1.6, o: 0.85 },
+  { key: "gfs_seamless",  title: "NOAA GFS",          color: "#8fa3c4", w: 1.6, o: 0.85 },
+  { key: "icon_seamless", title: "DWD ICON",          color: "#8fa3c4", w: 1.6, o: 0.85 },
 ];
 
-async function loadOpenMeteoCards(lat, lon, token) {
-  createCardShell("card-average", "📊", "5モデル平均", OPEN_METEO_URL, "average-card", "accent");
-  OPEN_METEO_SOURCES.forEach((s) => createCardShell(s.id, s.icon, s.title, OPEN_METEO_URL));
-  try {
-    const data = await fetchOpenMeteoMulti(lat, lon);
-    if (token !== requestToken) return;
-    lastOpenMeteoData = data;
-    renderOpenMeteoView();
-  } catch (e) {
-    if (token !== requestToken) return;
-    OPEN_METEO_SOURCES.forEach((s) => fillCardError(s.id, "取得に失敗しました: " + escapeHtml(e.message)));
-    fillCardError("card-average", "取得に失敗しました: " + escapeHtml(e.message));
-  }
-}
+// WMO天気コード → アイコン・日本語。アイコンとテキストは必ずこの1箇所から同時に取る。
+const WMO = [
+  [[0], "☀️", "晴れ"],
+  [[1], "🌤️", "晴れ時々くもり"],
+  [[2], "⛅️", "くもり時々晴れ"],
+  [[3], "☁️", "くもり"],
+  [[45, 48], "🌫️", "霧"],
+  [[51, 53, 55, 56, 57], "🌦️", "霧雨"],
+  [[61, 63, 65, 66, 67], "🌧️", "雨"],
+  [[71, 73, 75, 77, 85, 86], "❄️", "雪"],
+  [[80, 81, 82], "🌦️", "にわか雨"],
+  [[95, 96, 99], "⛈️", "雷雨"],
+];
 
-function renderOpenMeteoView() {
-  const data = lastOpenMeteoData;
-  if (!data) return;
-  const dailySeriesList = [];
-  const hourlySeriesList = [];
+const DOW = ["日", "月", "火", "水", "木", "金", "土"];
 
-  for (const s of OPEN_METEO_SOURCES) {
-    const daily = openMeteoSeries(data, s.model);
-    const hourly = openMeteoHourlySeries(data, s.model);
-    dailySeriesList.push(daily);
-    hourlySeriesList.push(hourly);
+const DIVERGE_THRESHOLD = 2.5; // °C。これ未満なら「一致」、以上かつ相対条件を満たせば「割れている」
+const POP_DIVERGE = 30;        // %。降水確率の幅がこれ以上なら割れている項目に追加
+const MAX_DIVERGE_DAYS = 2;
 
-    if (currentView === "daily") {
-      if (!daily) {
-        fillCardError(s.id, "このモデルのデータは取得できませんでした。");
-      } else {
-        fillCard(
-          s.id,
-          `<div class="updated">更新: ${new Date().toLocaleString("ja-JP")}</div>` +
-            dailyRowsHtml(daily.dates, daily.codes, daily.tmax, daily.tmin, daily.pop, daily.wind, dayOffset, DAILY_PAGE_SIZE)
-        );
-      }
-    } else {
-      if (!hourly) {
-        fillCardError(s.id, "このモデルの時間ごとデータは取得できませんでした。");
-      } else {
-        fillCard(
-          s.id,
-          `<div class="updated">更新: ${new Date().toLocaleString("ja-JP")}</div>` +
-            hourlyRowsHtml(hourly.times, hourly.codes, hourly.temps, hourly.pops, hourly.winds, hourOffset * 24)
-        );
-      }
-    }
-  }
+// グラフの座標系（viewBox 0 0 800 210）
+const VB_W = 800, VB_H = 210;
+const PLOT_L = 56, PLOT_R = 792;  // 罫線の左右端。左は気温目盛りのガター
+const X0 = 60, X_SPAN = 710;      // データ点の左端と横幅
+const Y_LO = 180, Y_SPAN = 140;   // Y(lo)=180, Y(hi)=40
+const BAND_Y = 26, BAND_H = 156;  // 割れている日の縦帯
 
-  if (currentView === "daily") {
-    const avg = averageDailySeries(dailySeriesList);
-    if (avg) {
-      fillCard(
-        "card-average",
-        `<div class="updated">Open-Meteo 5モデルの単純平均</div>` +
-          averageDailyChipsHtml(avg.dates, avg.codes, avg.tmax, avg.tmin, avg.pop, avg.wind, dayOffset, DAILY_PAGE_SIZE)
-      );
-    } else {
-      fillCardError("card-average", "平均を計算できませんでした。");
-    }
-  } else {
-    const avg = averageHourlySeries(hourlySeriesList);
-    if (avg) {
-      fillCard(
-        "card-average",
-        `<div class="updated">Open-Meteo 5モデルの単純平均</div>` +
-          averageHourlyChipsHtml(avg.times, avg.codes, avg.temps, avg.pops, avg.winds, hourOffset * 24)
-      );
-    } else {
-      fillCardError("card-average", "平均を計算できませんでした。");
-    }
-  }
+const STORE_FAVS = "wc:favs";
+const STORE_LAST = "wc:last";
+const CACHE_TTL = 10 * 60 * 1000;
 
-  updateNavUI();
-}
+const OM_DAILY = "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max";
+const OM_CURRENT = "temperature_2m,weather_code";
 
-function updateNavUI() {
-  const data = lastOpenMeteoData;
-  if (!data) return;
-  if (currentView === "daily") {
-    const dates = data.daily?.time || [];
-    const maxOffset = Math.max(0, Math.ceil(dates.length / DAILY_PAGE_SIZE) - 1) * DAILY_PAGE_SIZE;
-    dayOffset = Math.min(Math.max(dayOffset, 0), maxOffset);
-    const start = dates[dayOffset];
-    const endIdx = Math.min(dates.length - 1, dayOffset + DAILY_PAGE_SIZE - 1);
-    const end = dates[endIdx];
-    els.navLabel.textContent = start && end ? `${formatShortDate(start)} 〜 ${formatShortDate(end)}` : "";
-    els.navPrev.disabled = dayOffset <= 0;
-    els.navNext.disabled = dayOffset >= maxOffset;
-  } else {
-    const times = data.hourly?.time || [];
-    const now = Date.now();
-    let nowIdx = times.findIndex((t) => new Date(t).getTime() >= now);
-    if (nowIdx === -1) nowIdx = 0;
-    const maxHourOffsetDays = Math.max(0, Math.floor((times.length - nowIdx) / 24) - 1);
-    hourOffset = Math.min(Math.max(hourOffset, 0), maxHourOffsetDays);
-    const idx = Math.min(times.length - 1, nowIdx + hourOffset * 24);
-    els.navLabel.textContent = times[idx] ? formatShortDate(times[idx]) : "";
-    els.navPrev.disabled = hourOffset <= 0;
-    els.navNext.disabled = hourOffset >= maxHourOffsetDays;
-  }
-}
-
-async function loadOwmCard(lat, lon, token) {
-  const key = (localStorage.getItem(OWM_KEY_STORAGE) || "").trim();
-  if (!key) return;
-  const id = "card-owm";
-  createCardShell(id, "☁️", "OpenWeatherMap", "https://openweathermap.org/");
-  try {
-    const url = `https://api.openweathermap.org/data/2.5/forecast?lat=${lat}&lon=${lon}&appid=${encodeURIComponent(
-      key
-    )}&units=metric&lang=ja`;
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(res.status === 401 ? "APIキーが無効です" : `HTTP ${res.status}`);
-    const data = await res.json();
-    if (token !== requestToken) return;
-    lastOwmData = data;
-    renderOwmView();
-  } catch (e) {
-    if (token !== requestToken) return;
-    fillCardError(id, "取得に失敗しました: " + escapeHtml(e.message));
-  }
-}
-
-function safeExtreme(arr, fn) {
-  const vals = (arr || []).filter((v) => typeof v === "number" && Number.isFinite(v));
-  return vals.length ? fn(...vals) : null;
-}
-
-function renderOwmView() {
-  const data = lastOwmData;
-  if (!data) return;
-  const id = "card-owm";
-  if (!document.getElementById(id)) return;
-  const cityName = escapeHtml(data.city?.name || "");
-
-  try {
-    if (currentView === "daily") {
-      const byDay = new Map();
-      for (const item of data.list) {
-        const day = item.dt_txt.slice(0, 10);
-        if (!byDay.has(day)) byDay.set(day, { temps: [], codes: [], pops: [], winds: [] });
-        const bucket = byDay.get(day);
-        bucket.temps.push(item.main.temp);
-        bucket.codes.push(item.weather[0]?.id);
-        bucket.pops.push((item.pop || 0) * 100);
-        bucket.winds.push(item.wind?.speed);
-      }
-      const allDates = [...byDay.keys()];
-      if (dayOffset >= allDates.length) {
-        fillCard(
-          id,
-          `<div class="updated">都市: ${cityName}</div>` +
-            `<p class="card-error">OpenWeatherMapの予報範囲（この地点では${allDates.length}日分）を超えています。</p>`
-        );
-        return;
-      }
-      const tmax = allDates.map((d) => safeExtreme(byDay.get(d).temps, Math.max));
-      const tmin = allDates.map((d) => safeExtreme(byDay.get(d).temps, Math.min));
-      const pop = allDates.map((d) => safeExtreme(byDay.get(d).pops, Math.max));
-      const wind = allDates.map((d) => average(byDay.get(d).winds));
-      const codes = allDates.map((d) => {
-        const c = byDay.get(d).codes.filter((v) => v !== undefined && v !== null);
-        return c.length ? owmToWmoApprox(c[Math.floor(c.length / 2)]) : undefined;
-      });
-      fillCard(
-        id,
-        `<div class="updated">都市: ${cityName}（${allDates.length}日分）</div>` +
-          dailyRowsHtml(allDates, codes, tmax, tmin, pop, wind, dayOffset, DAILY_PAGE_SIZE)
-      );
-    } else {
-      const now = Date.now();
-      let nowIdx = data.list.findIndex((item) => new Date(item.dt_txt).getTime() >= now);
-      if (nowIdx === -1) nowIdx = 0;
-      const startIdx = nowIdx + hourOffset * 8;
-      const upcoming = data.list.slice(startIdx, startIdx + 8);
-      if (!upcoming.length) {
-        fillCard(
-          id,
-          `<div class="updated">都市: ${cityName}</div>` +
-            `<p class="card-error">OpenWeatherMapの予報範囲を超えています。</p>`
-        );
-        return;
-      }
-      const times = upcoming.map((i) => i.dt_txt);
-      const codes = upcoming.map((i) => owmToWmoApprox(i.weather[0]?.id));
-      const temps = upcoming.map((i) => i.main.temp);
-      const pops = upcoming.map((i) => (i.pop || 0) * 100);
-      const winds = upcoming.map((i) => i.wind?.speed);
-      fillCard(
-        id,
-        `<div class="updated">都市: ${cityName}（3時間おき）</div>` +
-          hourlyRowsHtml(times, codes, temps, pops, winds, 0, 8)
-      );
-    }
-  } catch (e) {
-    fillCardError(id, "表示中にエラーが発生しました: " + escapeHtml(e.message));
-  }
-}
-
-function owmToWmoApprox(owmCode) {
-  if (owmCode >= 200 && owmCode < 300) return 95;
-  if (owmCode >= 300 && owmCode < 400) return 51;
-  if (owmCode >= 500 && owmCode < 600) return 63;
-  if (owmCode >= 600 && owmCode < 700) return 73;
-  if (owmCode >= 700 && owmCode < 800) return 45;
-  if (owmCode === 800) return 0;
-  if (owmCode === 801) return 1;
-  if (owmCode === 802) return 2;
-  if (owmCode >= 803) return 3;
-  return 3;
-}
-
-async function getJmaAreaIndex() {
-  if (jmaAreaCache) return jmaAreaCache;
-  const res = await fetch("https://www.jma.go.jp/bosai/common/const/area.json");
-  if (!res.ok) throw new Error("気象庁の地域データ取得に失敗しました");
-  jmaAreaCache = await res.json();
-  return jmaAreaCache;
-}
-
-function findJmaOfficeCode(areaIndex, prefectureName) {
-  if (!prefectureName) return null;
-  const short = prefectureName.replace(/[都道府県]$/, "");
-  const offices = areaIndex.offices;
-  for (const [code, info] of Object.entries(offices)) {
-    if (info.name === prefectureName) return { code, name: info.name };
-  }
-  for (const [code, info] of Object.entries(offices)) {
-    if (info.name.includes(short) || prefectureName.includes(info.name.replace(/地方気象台|気象台/, ""))) {
-      return { code, name: info.name };
-    }
-  }
-  return null;
-}
-
-async function loadJmaCard(prefectureName, token) {
-  const id = "card-jma";
-  createCardShell(id, "🏛️", "気象庁 公式（都道府県代表）", "https://www.jma.go.jp/bosai/forecast/");
-  if (!prefectureName) {
-    fillCardError(id, "都道府県が特定できないため、気象庁の公式データは対象外です（海外地域など）。");
-    return;
-  }
-  try {
-    const areaIndex = await getJmaAreaIndex();
-    const office = findJmaOfficeCode(areaIndex, prefectureName);
-    if (token !== requestToken) return;
-    if (!office) {
-      fillCardError(id, `「${escapeHtml(prefectureName)}」に対応する気象庁の予報区が見つかりませんでした。`);
-      return;
-    }
-    const res = await fetch(`https://www.jma.go.jp/bosai/forecast/data/forecast/${office.code}.json`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    if (token !== requestToken) return;
-    const first = data[0];
-    const ts = first.timeSeries[0];
-    const area = ts.areas[0];
-    const reportTime = new Date(first.reportDatetime).toLocaleString("ja-JP");
-    const rows = ts.timeDefines
-      .map((t, i) => {
-        const label = new Date(t).toLocaleDateString("ja-JP", { month: "numeric", day: "numeric", weekday: "short" });
-        const windText = area.winds && area.winds[i] ? `<br><span class="jma-wind">💨${escapeHtml(area.winds[i])}</span>` : "";
-        return `<div class="day-row"><span class="day-label">${label}</span><span class="jma-text">${escapeHtml(area.weathers[i] || "")}${windText}</span></div>`;
-      })
-      .join("");
-    fillCard(
-      id,
-      `<div class="updated">発表: ${reportTime}（${escapeHtml(office.name)} / ${escapeHtml(area.area.name)}）</div>` +
-        rows +
-        `<a class="card-link" href="https://www.jma.go.jp/bosai/forecast/#area_type=offices&area_code=${office.code}" target="_blank" rel="noopener noreferrer">気象庁サイトで詳細を見る →</a>`
-    );
-  } catch (e) {
-    if (token !== requestToken) return;
-    fillCardError(id, "取得に失敗しました: " + escapeHtml(e.message));
-  }
-}
-
-// 気象庁の警報・注意報コード対応表（判明分のみ。未知のコードは番号をそのまま表示する）
+/* 気象庁の警報・注意報コード対応表（判明分のみ。未知のコードは番号をそのまま表示する） */
 const JMA_WARNING_NAMES = {
   "02": "暴風雪警報", "03": "大雨警報", "04": "洪水警報", "05": "暴風警報",
   "06": "大雪警報", "07": "波浪警報", "08": "高潮警報",
@@ -707,190 +68,1328 @@ const JMA_WARNING_NAMES = {
   "32": "暴風雪特別警報", "33": "大雨特別警報", "35": "暴風特別警報",
   "36": "大雪特別警報", "37": "波浪特別警報", "38": "高潮特別警報",
 };
-
-function jmaWarningLabel(code) {
-  return JMA_WARNING_NAMES[code] || `警報・注意報（コード${code}）`;
-}
+const JMA_SPECIAL = ["32", "33", "35", "36", "37", "38"];
+const JMA_WARN = ["02", "03", "04", "05", "06", "07", "08"];
 
 const HEAT_ALERT_NOTE =
-  `<p class="heat-alert-note">🌡️ 熱中症警戒アラートは気象庁の警報・注意報には含まれていません。` +
-  `<a href="https://www.wbgt.env.go.jp/alert.php" target="_blank" rel="noopener noreferrer">環境省 熱中症予防情報サイト</a>` +
-  `で発表状況をご確認ください（自動取得は行っていません）。</p>`;
+  '<p class="heat-alert-note">🌡️ 熱中症警戒アラートは気象庁の警報・注意報には含まれていません。' +
+  '<a href="https://www.wbgt.env.go.jp/alert.php" target="_blank" rel="noopener noreferrer">環境省 熱中症予防情報サイト</a>' +
+  "で発表状況をご確認ください（自動取得は行っていません）。</p>";
 
-async function loadJmaWarningCard(prefectureName, token) {
-  const id = "card-jma-warning";
-  createCardShell(id, "⚠️", "気象庁 警報・注意報", "https://www.jma.go.jp/bosai/warning/", "warning-card", "warning");
-  if (!prefectureName) {
-    fillCard(
-      id,
-      `<p class="card-error">都道府県が特定できないため、警報・注意報は対象外です（海外地域など）。</p>${HEAT_ALERT_NOTE}`
-    );
-    return;
+/* ---------------------------------------------------------------- ユーティリティ */
+
+function escapeHtml(str) {
+  return String(str).replace(/[&<>"']/g, (c) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
+}
+
+const isNum = (v) => v != null && Number.isFinite(Number(v));
+const num = (v) => (isNum(v) ? Math.round(Number(v)) : null);
+const dash = (v) => (v == null ? "–" : v);
+// 属性やスタイルに埋める数値。NaN/Infinity が属性を壊すのを防ぐ
+const n1 = (v) => (Number.isFinite(v) ? v.toFixed(1) : "0");
+
+function wmo(code) {
+  if (code == null) return { icon: "…", label: "–" };
+  for (const [codes, icon, label] of WMO) {
+    if (codes.indexOf(Number(code)) >= 0) return { icon, label };
   }
-  try {
-    const areaIndex = await getJmaAreaIndex();
-    const office = findJmaOfficeCode(areaIndex, prefectureName);
-    if (token !== requestToken) return;
-    if (!office) {
-      fillCard(
-        id,
-        `<p class="card-error">「${escapeHtml(prefectureName)}」に対応する気象庁の予報区が見つかりませんでした。</p>${HEAT_ALERT_NOTE}`
-      );
-      return;
+  return { icon: "⛅️", label: "くもり" };
+}
+
+function dayLabel(iso, i) {
+  if (i === 0) return "今日";
+  const d = new Date(iso + "T00:00:00"); // T00:00:00 を外すと UTC 解釈になり日付がずれる
+  return Number.isNaN(d.getTime()) ? "" : DOW[d.getDay()];
+}
+
+function describeError(e) {
+  if (e && e.name === "AbortError") return "通信がタイムアウトしました。";
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return "オフラインです。通信環境をご確認ください。";
+  }
+  if (e instanceof TypeError) return "通信に失敗しました。通信環境をご確認ください。";
+  return (e && e.message) || "取得に失敗しました。";
+}
+
+function placeId(lat, lon) {
+  return Number(lat).toFixed(4) + "," + Number(lon).toFixed(4);
+}
+
+function samePlace(a, b) {
+  return a && b && Math.abs(a.lat - b.lat) < 1e-4 && Math.abs(a.lon - b.lon) < 1e-4;
+}
+
+/* ---------------------------------------------------------------- 通信 */
+
+function fetchJSON(url, timeout) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeout || 12000);
+  return fetch(url, { signal: ctrl.signal })
+    .then((res) => {
+      if (res.status === 429) throw new Error("アクセスが集中しています。少し時間をおいてお試しください。");
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return res.json();
+    })
+    .finally(() => clearTimeout(timer));
+}
+
+// 地点ごとの概況は往復で何度も取りに行かないようメモリキャッシュする
+const forecastCache = new Map();
+
+function fetchForecast(lat, lon, multi) {
+  const key = placeId(lat, lon) + "|" + (multi ? "m" : "s");
+  const hit = forecastCache.get(key);
+  if (hit && Date.now() - hit.t < CACHE_TTL) return Promise.resolve(hit.data);
+
+  let url =
+    "https://api.open-meteo.com/v1/forecast?latitude=" + encodeURIComponent(lat) +
+    "&longitude=" + encodeURIComponent(lon) +
+    "&daily=" + OM_DAILY +
+    "&current=" + OM_CURRENT +
+    "&timezone=auto&forecast_days=7";
+  if (multi) url += "&models=" + MODELS.map((m) => m.key).join(",");
+
+  return fetchJSON(url).then((data) => {
+    forecastCache.set(key, { t: Date.now(), data });
+    return data;
+  });
+}
+
+function geocode(query) {
+  return fetchJSON(
+    "https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1" +
+    "&accept-language=ja&limit=6&q=" + encodeURIComponent(query)
+  );
+}
+
+function reverseGeocode(lat, lon) {
+  return fetchJSON(
+    "https://nominatim.openstreetmap.org/reverse?format=jsonv2&accept-language=ja" +
+    "&lat=" + encodeURIComponent(lat) + "&lon=" + encodeURIComponent(lon)
+  ).then((j) => {
+    const a = (j && j.address) || {};
+    const name = [a.city || a.town || a.village || a.county, a.suburb || a.city_district]
+      .filter(Boolean).join(" ");
+    return { name: name || null, pref: prefOf(a), subpref: a.subprovince || null };
+  });
+}
+
+// 北海道は state が無く province に入る。振興局名は subprovince。
+function prefOf(address) {
+  const a = address || {};
+  return a.state || a.province || null;
+}
+
+/* ---------------------------------------------------------------- 気象庁 警報・注意報 */
+
+let jmaAreaPromise = null; // Promise をキャッシュして同時呼び出しの二重 fetch を防ぐ
+
+function getJmaAreaIndex() {
+  if (!jmaAreaPromise) {
+    jmaAreaPromise = fetchJSON("https://www.jma.go.jp/bosai/common/const/area.json")
+      .catch((e) => { jmaAreaPromise = null; throw e; });
+  }
+  return jmaAreaPromise;
+}
+
+/*
+  area.json の offices には「北海道」「沖縄県」という名前は存在しない。
+  北海道は8地方（石狩・空知・後志地方 など）に分割されているため、
+  Nominatim の subprovince（例: 石狩振興局）から地方名を引く必要がある。
+*/
+function findJmaOffice(areaIndex, pref, subpref) {
+  const offices = (areaIndex && areaIndex.offices) || {};
+  const entries = Object.entries(offices);
+  if (!entries.length) return null;
+
+  if (pref) {
+    for (const [code, info] of entries) {
+      if (info.name === pref) return { code, name: info.name };
     }
-    const res = await fetch(`https://www.jma.go.jp/bosai/warning/data/warning/${office.code}.json`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    if (token !== requestToken) return;
-    const active = new Set();
-    for (const areaType of data.areaTypes || []) {
-      for (const area of areaType.areas || []) {
-        for (const w of area.warnings || []) {
-          if (!w.code || w.status === "解除") continue;
-          active.add(jmaWarningLabel(w.code));
-        }
+  }
+  if (subpref) {
+    const token = String(subpref).replace(/(総合振興局|振興局|支庁)$/, "");
+    if (token) {
+      for (const [code, info] of entries) {
+        if (info.name.indexOf(token) >= 0) return { code, name: info.name };
       }
     }
-    const card = document.getElementById(id);
-    if (card) card.classList.toggle("warning-card-active", active.size > 0);
-
-    const detailLink = `<a class="card-link" href="https://www.jma.go.jp/bosai/warning/#area_type=offices&area_code=${office.code}" target="_blank" rel="noopener noreferrer">気象庁サイトで詳細を見る →</a>`;
-
-    if (active.size === 0) {
-      fillCard(
-        id,
-        `<p class="warning-ok">✅ 現在、${escapeHtml(office.name)}管内に発表中の警報・注意報はありません。</p>${HEAT_ALERT_NOTE}`
-      );
-    } else {
-      const items = [...active].map((label) => `<li class="warning-item">⚠️ ${escapeHtml(label)}</li>`).join("");
-      fillCard(id, `<ul class="warning-list">${items}</ul>${detailLink}${HEAT_ALERT_NOTE}`);
+  }
+  if (pref) {
+    const short = pref.replace(/[都道府県]$/, "");
+    if (short) {
+      for (const [code, info] of entries) {
+        if (info.name.indexOf(short) >= 0) return { code, name: info.name };
+      }
     }
-  } catch (e) {
-    if (token !== requestToken) return;
-    fillCard(id, `<p class="card-error">取得に失敗しました: ${escapeHtml(e.message)}</p>${HEAT_ALERT_NOTE}`);
+  }
+  return null;
+}
+
+function warningLevel(code) {
+  if (JMA_SPECIAL.indexOf(code) >= 0) return "special";
+  if (JMA_WARN.indexOf(code) >= 0) return "warn";
+  return "advisory";
+}
+
+function jmaWarningLabel(code) {
+  return JMA_WARNING_NAMES[code] || "警報・注意報（コード" + code + "）";
+}
+
+/*
+  DOM には一切触れない。結果を state.warning に入れ、描画は render() に任せる。
+  （直接 DOM を書き換えると、その後の任意の setState が比較画面を再構築して消してしまう）
+*/
+async function fetchWarnings(pref, subpref) {
+  if (!pref) return { status: "unknown" };
+  const areaIndex = await getJmaAreaIndex();
+  const office = findJmaOffice(areaIndex, pref, subpref);
+  if (!office) return { status: "unknown" };
+
+  const data = await fetchJSON(
+    "https://www.jma.go.jp/bosai/warning/data/warning/" + encodeURIComponent(office.code) + ".json"
+  );
+
+  const seen = new Map();
+  for (const areaType of data.areaTypes || []) {
+    for (const area of areaType.areas || []) {
+      for (const w of area.warnings || []) {
+        if (!w.code || w.status === "解除") continue;
+        if (!seen.has(w.code)) seen.set(w.code, warningLevel(w.code));
+      }
+    }
+  }
+  const items = [...seen.entries()]
+    .map(([code, level]) => ({ label: jmaWarningLabel(code), level }))
+    .sort((a, b) => rank(b.level) - rank(a.level));
+
+  const top = items.length ? items[0].level : null;
+  return {
+    status: items.length ? "active" : "ok",
+    level: top,
+    officeName: office.name,
+    officeCode: office.code,
+    items,
+  };
+  function rank(l) { return l === "special" ? 2 : l === "warn" ? 1 : 0; }
+}
+
+/* ---------------------------------------------------------------- 保存 */
+
+const okPlace = (p) =>
+  p && typeof p === "object" &&
+  Number.isFinite(p.lat) && Number.isFinite(p.lon) &&
+  Math.abs(p.lat) <= 90 && Math.abs(p.lon) <= 180 &&
+  typeof p.name === "string";
+
+// JSON.parse の try/catch だけでは不十分。"{}" は parse を通り抜けて forEach で落ちる。
+function loadFavs() {
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem(STORE_FAVS) || "[]"); } catch (e) { raw = null; }
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(okPlace).slice(0, 50).map((p) => ({
+    id: p.id || placeId(p.lat, p.lon),
+    name: p.name, lat: p.lat, lon: p.lon,
+    pref: p.pref || null, subpref: p.subpref || null,
+  }));
+}
+
+function saveFavs(favs) {
+  try { localStorage.setItem(STORE_FAVS, JSON.stringify(favs)); } catch (e) { /* 保存不可でも動作は継続 */ }
+}
+
+function loadLast() {
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem(STORE_LAST) || "null"); } catch (e) { raw = null; }
+  return okPlace(raw) ? raw : null;
+}
+
+function saveLast(place) {
+  // 「現在地」という文字列を保存すると次回「現在地（前回の検索地点）」になってしまう
+  if (!place || !place.name || place.name === "現在地") return;
+  try {
+    localStorage.setItem(STORE_LAST, JSON.stringify({
+      name: place.name, lat: place.lat, lon: place.lon,
+      pref: place.pref || null, subpref: place.subpref || null,
+    }));
+  } catch (e) { /* noop */ }
+}
+
+/* ---------------------------------------------------------------- state */
+
+const state = {
+  view: "home",
+  searchOpen: false,
+  editing: false,
+  searching: false,
+  searchError: "",
+  candidates: null,        // null=未検索 / []=0件
+  place: null,             // {name, lat, lon, pref, subpref, isCurrent, viaLast}
+  home: null,              // {sum, chart}
+  homeError: "",
+  geoState: "idle",        // idle / locating / ok / denied / unsupported
+  favs: [],
+  favData: {},             // id -> {status:'loading'|'ok'|'error', sum}
+  detail: null,            // {place, sum, chart}
+  pending: null,           // 読み込み中／失敗時に表示している地点
+  detailLoading: false,
+  detailError: "",
+  warning: null,           // fetchWarnings の戻り値
+  detailsOpen: false,
+  mounted: false,
+};
+
+// 用途ごとに別カウンタ。1本にすると geolocation の完了でお気に入りの取得が全滅する。
+let homeSeq = 0, detailSeq = 0, searchSeq = 0;
+
+// 同じタイミングで解決した複数の非同期処理をまとめて1回だけ描画する。
+// requestAnimationFrame は非表示タブで停止し、裏で読み込んだ内容が反映されないため使わない。
+let renderQueued = false;
+function setState(patch) {
+  if (patch) Object.assign(state, patch);
+  if (renderQueued) return;
+  renderQueued = true;
+  setTimeout(() => { renderQueued = false; render(); }, 0);
+}
+
+function announce(msg) {
+  const el = document.getElementById("live");
+  if (el) el.textContent = msg;
+}
+
+/* ---------------------------------------------------------------- 概況 */
+
+function summarize(raw, model) {
+  const d = (raw && raw.daily) || {};
+  const c = (raw && raw.current) || {};
+  const get = (base) => {
+    const arr = model ? (d[base + "_" + model] || d[base]) : d[base];
+    return Array.isArray(arr) ? arr : [];
+  };
+  // 実測: models= を付けても current にサフィックスは付かない（daily のみ）
+  const code = c.weather_code != null ? c.weather_code : get("weather_code")[0];
+  const w = wmo(code == null ? null : code); // アイコンとテキストは必ず同じ code から
+  return {
+    temp: num(c.temperature_2m),
+    icon: w.icon,
+    desc: w.label,
+    max: num(get("temperature_2m_max")[0]),
+    min: num(get("temperature_2m_min")[0]),
+    pop: num(get("precipitation_probability_max")[0]),
+  };
+}
+
+/* ---------------------------------------------------------------- グラフ計算 */
+
+function buildChart(raw) {
+  const d = (raw && raw.daily) || {};
+  const time = Array.isArray(d.time) ? d.time : [];
+
+  // 長さではなく「有効値があるか」で採否を決める。
+  // 気象庁モデルの降水確率のように、長さ7の全 null 配列が実際に返る。
+  const series = MODELS.map((m) => ({
+    m,
+    max: d["temperature_2m_max_" + m.key] || [],
+    min: d["temperature_2m_min_" + m.key] || [],
+    code: d["weather_code_" + m.key] || [],
+    pop: d["precipitation_probability_max_" + m.key] || [],
+  })).filter((s) => s.max.some(isNum));
+
+  if (!series.length || !time.length) return null;
+
+  const perDay = [];
+  for (let i = 0; i < time.length; i++) {
+    const vals = series.map((s) => s.max[i]).filter(isNum).map(Number);
+    if (!vals.length) continue;
+    const mins = series.map((s) => s.min[i]).filter(isNum).map(Number);
+    const pops = series.map((s) => s.pop[i]).filter(isNum).map(Number);
+    const codes = series.map((s) => s.code[i]).filter((v) => v != null);
+    perDay.push({
+      i, iso: time[i], label: dayLabel(time[i], i),
+      hi: Math.max.apply(null, vals),
+      lo: Math.min.apply(null, vals),
+      minLo: mins.length ? Math.min.apply(null, mins) : null,
+      popLo: pops.length ? Math.min.apply(null, pops) : null,
+      popHi: pops.length ? Math.max.apply(null, pops) : null,
+      code: codes.length ? codes[0] : null,
+    });
+  }
+  const n = perDay.length;
+  if (!n) return null;
+  // X には「位置インデックス k」を使う。元配列の添字 i を渡すと欠損日がある週で
+  // 最終日が viewBox の外へ飛ぶ。
+  perDay.forEach((p, k) => { p.k = k; });
+
+  const hi = Math.ceil(Math.max.apply(null, perDay.map((p) => p.hi))) + 2;
+  const lo = Math.floor(Math.min.apply(null, perDay.map((p) => p.lo))) - 2;
+  const step = n > 1 ? X_SPAN / (n - 1) : 0; // n===1 は 0（Infinity*0=NaN の回避）
+  const X = (k) => X0 + k * step;
+  const Y = (t) => Y_LO - ((t - lo) / (hi - lo)) * Y_SPAN;
+
+  const grid = [0, 1, 2, 3].map((k) => {
+    const t = lo + ((hi - lo) * (3 - k)) / 3;
+    return { y: Y(t), label: Math.round(t) + "°" };
+  });
+
+  // ばらつき帯: 各日の最大値を結び、最小値を逆順に戻る閉パス
+  const top = perDay.map((p) => X(p.k) + "," + n1(Y(p.hi)));
+  const bot = perDay.slice().reverse().map((p) => X(p.k) + "," + n1(Y(p.lo)));
+  const band = "M" + top.join(" L") + " L" + bot.join(" L") + " Z";
+
+  // null の点で線を切る。null をそのまま Y() に渡すと NaN ではなく 0℃ の位置を返し、
+  // 無警告で「0℃の幽霊線」が引かれる。
+  const lines = series.map((s) => {
+    const segs = [];
+    let cur = [];
+    perDay.forEach((p) => {
+      const v = s.max[p.i];
+      if (isNum(v)) cur.push(n1(X(p.k)) + "," + n1(Y(Number(v))));
+      else { if (cur.length > 1) segs.push(cur.join(" ")); cur = []; }
+    });
+    if (cur.length > 1) segs.push(cur.join(" "));
+    return { segs, color: s.m.color, w: s.m.w, o: s.m.o };
+  }).sort((a, b) => a.w - b.w); // 細い順に描いて主要線を最前面に
+
+  /* --- 割れている日の判定（相対判定） ---
+     固定しきい値だけだと真夏・真冬は週の大半が「割れている」になり情報量を失う。
+     spread が週の中央値の 1.4 倍以上で、かつ絶対値もしきい値以上の日の上位2日だけを採る。 */
+  const spreads = perDay.map((p) => p.hi - p.lo);
+  const sorted = spreads.slice().sort((a, b) => a - b); // 既定の sort は辞書順なので比較関数は必須
+  const median = sorted.length % 2
+    ? sorted[(sorted.length - 1) / 2]
+    : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
+
+  const cands = perDay.filter((p) => p.hi - p.lo >= DIVERGE_THRESHOLD);
+  const standouts = cands.filter((p) => p.hi - p.lo >= median * 1.4);
+  /* 週全体が一様にばらついている週では median*1.4 に誰も届かない。
+     そこを空にすると「4°もばらついているのに、おおむね一致」と嘘をつくことになるため、
+     相対条件は「どの日を選ぶか」にだけ使い、「出すかどうか」は絶対条件で決める。 */
+  const picked = (standouts.length ? standouts : cands).slice()
+    .sort((a, b) => (b.hi - b.lo) - (a.hi - a.lo))
+    .slice(0, MAX_DIVERGE_DAYS);
+  const pickedK = new Set(picked.map((p) => p.k));
+  // フラグは最終集合にだけ立てる。グラフのハイライトとカードの件数を必ず一致させる。
+  perDay.forEach((p) => { p.diverge = pickedK.has(p.k); });
+  const divergeDays = perDay.filter((p) => p.diverge); // 日付順に戻る
+  const extraDiverge = Math.max(0, cands.length - picked.length);
+
+  // 縦帯は両端を独立にクランプする。初日は左に、最終日は右にはみ出す。
+  const hot = divergeDays.map((p) => {
+    const x0 = Math.max(PLOT_L, X(p.k) - step * 0.44);
+    const x1 = Math.min(PLOT_R, X(p.k) + step * 0.44);
+    return { x: x0, w: Math.max(0, x1 - x0) };
+  });
+
+  const primary = series[0];
+  const dots = [];
+  perDay.forEach((p) => {
+    const v = primary.max[p.i];
+    if (!isNum(v)) return;
+    dots.push({
+      x: X(p.k), y: Y(Number(v)),
+      r: p.diverge ? 4.5 : 4,
+      fill: p.diverge ? "#c2410c" : "#2f6fed",
+    });
+  });
+
+  const xLabels = perDay.map((p) => ({ x: X(p.k), label: p.label, diverge: p.diverge }));
+
+  /* --- カード --- */
+  const divergeItems = [];
+  divergeDays.forEach((p) => {
+    divergeItems.push({
+      day: p.label,
+      text: "最高気温 " + Math.round(p.lo) + "〜" + Math.round(p.hi) + "°",
+      left: ((p.lo - lo) / (hi - lo)) * 100,
+      width: Math.max(6, ((p.hi - p.lo) / (hi - lo)) * 100),
+    });
+    if (p.popHi != null && p.popLo != null && p.popHi - p.popLo >= POP_DIVERGE) {
+      divergeItems.push({
+        day: p.label,
+        text: "降水確率 " + Math.round(p.popLo) + "〜" + Math.round(p.popHi) + "%",
+        left: p.popLo,
+        width: Math.max(6, p.popHi - p.popLo),
+      });
+    }
+  });
+
+  // 「割れていない日」で代用しない。独立した絶対条件で判定する。
+  // どちらにも当てはまらない中間の日は、両方のカードから外れる。
+  const agreeItems = perDay
+    .filter((p) => p.hi - p.lo < DIVERGE_THRESHOLD)
+    .map((p) => {
+      const w = wmo(p.code);
+      const pop = p.popHi == null ? "" : "　降水 " + Math.round(p.popHi) + "%";
+      return {
+        day: p.label,
+        text: w.icon + " " + w.label + "　" + Math.round(p.lo) + "〜" + Math.round(p.hi) + "°" + pop,
+      };
+    });
+
+  const sourceRows = series.map((s) => ({
+    title: s.m.title,
+    color: s.m.color,
+    days: perDay.map((p) => ({
+      day: p.label,
+      icon: wmo(s.code[p.i] == null ? null : s.code[p.i]).icon,
+      max: isNum(s.max[p.i]) ? Math.round(Number(s.max[p.i])) + "°" : "–",
+      min: isNum(s.min[p.i]) ? Math.round(Number(s.min[p.i])) + "°" : "–",
+      pop: isNum(s.pop[p.i]) ? Math.round(Number(s.pop[p.i])) + "%" : "–",
+    })),
+  }));
+
+  const maxSpread = divergeDays.length
+    ? Math.max.apply(null, divergeDays.map((p) => p.hi - p.lo))
+    : 0;
+
+  return {
+    grid, band, lines, hot, dots, xLabels,
+    divergeItems, agreeItems, sourceRows,
+    divergeDays: divergeDays.map((p) => p.label),
+    extraDiverge, maxSpread,
+    sourceCount: series.length,
+    // 一致の宣言は「グラフで強調した日があるか」ではなく「しきい値を超える日があるか」で決める。
+    // 上位2日に絞った結果を根拠にすると、ばらつきの大きい週で誤った安心を与える。
+    calm: cands.length === 0,
+    agreement: cands.length ? "一部の日で予報が割れています" : "各社の予報はおおむね一致",
+  };
+}
+
+/* ---------------------------------------------------------------- 描画: 部品 */
+
+function heroHtml(cfg) {
+  const s = cfg.sum || {};
+  const tag = cfg.tag
+    ? '<span class="hero-place-tag">' + escapeHtml(cfg.tag) + "</span>" : "";
+  const pin = cfg.pin ? "<span aria-hidden=\"true\">📍</span>" : "";
+
+  // 現在地が使えない旨の通知。CTA は潰さず、その上に1行として出す
+  const notice = cfg.notice
+    ? '<div class="hero-notice"><span>' + escapeHtml(cfg.notice) + "</span>" +
+      (cfg.retry ? '<button type="button" class="hero-retry" data-action="retry-geo">現在地を使う</button>' : "") +
+      "</div>"
+    : "";
+
+  let bottom = "";
+  if (cfg.cta) {
+    bottom =
+      '<button type="button" class="hero-cta" data-action="open-current">' +
+        '<span class="hero-agree">' + escapeHtml(cfg.agree || "") + "</span>" +
+        "<span>各社の比較を見る →</span>" +
+      "</button>";
+  } else if (cfg.strip) {
+    bottom =
+      '<div class="hero-strip' + (cfg.stripMuted ? " is-muted" : "") + '">' +
+        "<span>" + escapeHtml(cfg.strip) + "</span>" +
+      "</div>";
+  }
+
+  return (
+    '<div class="hero' + (cfg.wide ? " hero-detail" : "") + '">' +
+      '<div class="hero-place">' + pin +
+        '<span class="hero-place-name">' + escapeHtml(cfg.label || "") + "</span>" + tag +
+      "</div>" +
+      '<div class="hero-main">' +
+        '<div class="hero-temp">' +
+          '<div class="hero-temp-num">' + dash(s.temp) + "</div>" +
+          '<div class="hero-deg">°</div>' +
+        "</div>" +
+        '<div class="hero-cond">' +
+          '<div class="hero-icon" aria-hidden="true">' + (s.icon || "…") + "</div>" +
+          '<div class="hero-desc">' + escapeHtml(cfg.desc || s.desc || "–") + "</div>" +
+        "</div>" +
+      "</div>" +
+      '<div class="hero-chips">' +
+        chip("最高", s.max == null ? "–" : s.max + "°") +
+        chip("最低", s.min == null ? "–" : s.min + "°") +
+        chip("降水確率(最大)", s.pop == null ? "–" : s.pop + "%") +
+      "</div>" +
+      notice + bottom +
+    "</div>"
+  );
+
+  function chip(label, value) {
+    return '<div class="hero-chip"><div class="hero-chip-l">' + escapeHtml(label) +
+      '</div><div class="hero-chip-v">' + escapeHtml(value) + "</div></div>";
   }
 }
 
-// tenki.jp の都道府県別ページは https://tenki.jp/forecast/{地方コード}/{都道府県コード}/ という構造
-// （北海道のみ地方トップ「1」に統一）。ウェザーニュースは https://weathernews.jp/onebox/tenki/{ローマ字}/
-const TENKI_PREF_CODES = {
-  "北海道": "1",
-  "青森県": "2/5", "岩手県": "2/6", "宮城県": "2/7", "秋田県": "2/8", "山形県": "2/9", "福島県": "2/10",
-  "茨城県": "3/11", "栃木県": "3/12", "群馬県": "3/13", "埼玉県": "3/14", "千葉県": "3/15", "東京都": "3/16",
-  "神奈川県": "3/17", "山梨県": "3/22", "長野県": "3/23",
-  "新潟県": "4/18", "富山県": "4/19", "石川県": "4/20", "福井県": "4/21",
-  "岐阜県": "5/24", "静岡県": "5/25", "愛知県": "5/26", "三重県": "5/27",
-  "滋賀県": "6/28", "京都府": "6/29", "大阪府": "6/30", "兵庫県": "6/31", "奈良県": "6/32", "和歌山県": "6/33",
-  "鳥取県": "7/34", "島根県": "7/35", "岡山県": "7/36", "広島県": "7/37", "山口県": "7/38",
-  "徳島県": "8/39", "香川県": "8/40", "愛媛県": "8/41", "高知県": "8/42",
-  "福岡県": "9/43", "佐賀県": "9/44", "長崎県": "9/45", "熊本県": "9/46", "大分県": "9/47", "宮崎県": "9/48", "鹿児島県": "9/49",
-  "沖縄県": "10/50",
-};
-
-const WEATHERNEWS_PREF_SLUGS = {
-  "北海道": "hokkaido",
-  "青森県": "aomori", "岩手県": "iwate", "宮城県": "miyagi", "秋田県": "akita", "山形県": "yamagata", "福島県": "fukushima",
-  "茨城県": "ibaraki", "栃木県": "tochigi", "群馬県": "gunma", "埼玉県": "saitama", "千葉県": "chiba", "東京都": "tokyo",
-  "神奈川県": "kanagawa", "山梨県": "yamanashi", "長野県": "nagano",
-  "新潟県": "niigata", "富山県": "toyama", "石川県": "ishikawa", "福井県": "fukui",
-  "岐阜県": "gifu", "静岡県": "shizuoka", "愛知県": "aichi", "三重県": "mie",
-  "滋賀県": "shiga", "京都府": "kyoto", "大阪府": "osaka", "兵庫県": "hyogo", "奈良県": "nara", "和歌山県": "wakayama",
-  "鳥取県": "tottori", "島根県": "shimane", "岡山県": "okayama", "広島県": "hiroshima", "山口県": "yamaguchi",
-  "徳島県": "tokushima", "香川県": "kagawa", "愛媛県": "ehime", "高知県": "kouchi",
-  "福岡県": "fukuoka", "佐賀県": "saga", "長崎県": "nagasaki", "熊本県": "kumamoto", "大分県": "oita", "宮崎県": "miyazaki", "鹿児島県": "kagoshima",
-  "沖縄県": "okinawa",
-};
-
-function loadLinkOutCards(prefectureName) {
-  const tenkiCode = prefectureName && TENKI_PREF_CODES[prefectureName];
-  const wnSlug = prefectureName && WEATHERNEWS_PREF_SLUGS[prefectureName];
-  const scrapeNote = "自動取得（スクレイピング）は行っていません。";
-
-  const sites = [
-    {
-      id: "card-weathernews",
-      icon: "📡",
-      title: "ウェザーニュース",
-      url: wnSlug ? `https://weathernews.jp/onebox/tenki/${wnSlug}/` : "https://weathernews.jp/",
-      specific: !!wnSlug,
-    },
-    {
-      id: "card-tenkijp",
-      icon: "🗾",
-      title: "tenki.jp（日本気象協会）",
-      url: tenkiCode ? `https://tenki.jp/forecast/${tenkiCode}/` : "https://tenki.jp/",
-      specific: !!tenkiCode,
-    },
-  ];
-
-  for (const site of sites) {
-    createCardShell(site.id, site.icon, site.title, site.url);
-    const note = site.specific
-      ? `${escapeHtml(prefectureName)}のページに移動します（都道府県単位です。ピンポイント地点ではありません）。${scrapeNote}`
-      : `対応する都道府県ページが見つからないため、トップページを表示します。${scrapeNote}`;
-    fillCard(
-      site.id,
-      `<p class="link-out-note">${note}</p><a class="card-link" href="${site.url}" target="_blank" rel="noopener noreferrer">${site.icon} ${site.title} を見る →</a>`
+function warningCardHtml(w) {
+  if (!w || w.status === "unknown" || w.status === "error") {
+    // 「対象外です」という無意味なカードは出さず、リンク1本に畳む
+    return (
+      '<section class="card warn-card">' +
+        '<div class="warn-h">⚠️ 気象警報・注意報</div>' +
+        '<p class="warn-ok">この地点の予報区を特定できませんでした。</p>' +
+        '<a class="warn-link" href="https://www.jma.go.jp/bosai/warning/" target="_blank" rel="noopener noreferrer">気象庁の警報・注意報を見る →</a>' +
+        HEAT_ALERT_NOTE +
+      "</section>"
     );
   }
-}
+  const link =
+    '<a class="warn-link" href="https://www.jma.go.jp/bosai/warning/#area_type=offices&area_code=' +
+    encodeURIComponent(w.officeCode) +
+    '" target="_blank" rel="noopener noreferrer">気象庁サイトで詳細を見る →</a>';
 
-async function runComparison(loc) {
-  const token = ++requestToken;
-  clearResults();
-  dayOffset = 0;
-  hourOffset = 0;
-  const lat = Number(loc.lat);
-  const lon = Number(loc.lon);
-  const prefecture = loc.address?.state || loc.address?.province || null;
-  document.title = `天気比較: ${loc.display_name.split(",")[0]}`;
-  const heading = document.createElement("p");
-  heading.className = "location-heading";
-  heading.textContent = `📍 ${loc.display_name}`;
-  els.results.appendChild(heading);
-  setStatus("", null);
-  els.toolbar.classList.remove("hidden");
-
-  const tasks = [
-    loadJmaWarningCard(prefecture, token),
-    loadOpenMeteoCards(lat, lon, token),
-    loadOwmCard(lat, lon, token),
-    loadJmaCard(prefecture, token),
-  ];
-  loadLinkOutCards(prefecture);
-  await Promise.allSettled(tasks);
-}
-
-els.form.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const query = els.input.value.trim();
-  if (!query) return;
-  const searchId = ++requestToken;
-  els.btn.disabled = true;
-  els.btn.classList.add("loading");
-  clearResults();
-  els.candidates.classList.add("hidden");
-  els.input.setAttribute("aria-expanded", "false");
-  setStatus("地名を検索しています...", "loading");
-  try {
-    const list = await geocode(query);
-    if (searchId !== requestToken) return; // より新しい検索に追い越された
-    if (!list.length) {
-      setStatus("該当する地名が見つかりませんでした。別のキーワードでお試しください。", "error");
-      return;
-    }
-    setStatus("", null);
-    if (list.length === 1) {
-      await runComparison(list[0]);
-    } else {
-      renderCandidates(list);
-      setStatus("候補が複数見つかりました。該当する地名を選択してください。", "loading");
-    }
-  } catch (err) {
-    if (searchId !== requestToken) return;
-    setStatus("エラーが発生しました: " + err.message, "error");
-  } finally {
-    els.btn.disabled = false;
-    els.btn.classList.remove("loading");
+  if (w.status === "ok") {
+    return (
+      '<section class="card warn-card">' +
+        '<div class="warn-h">⚠️ 気象警報・注意報</div>' +
+        '<p class="warn-ok">✅ 現在、' + escapeHtml(w.officeName) + "管内に発表中の警報・注意報はありません。</p>" +
+        link + HEAT_ALERT_NOTE +
+      "</section>"
+    );
   }
-});
+
+  const cls = w.level === "special" ? " is-special" : w.level === "warn" ? " is-warn" : "";
+  const head = w.level === "special" ? "🚨 気象特別警報" : w.level === "warn" ? "⚠️ 気象警報" : "⚠️ 気象注意報";
+  const items = w.items.map((it) =>
+    '<li class="warn-item' + (it.level === "special" ? " is-special" : "") + '">' +
+    (it.level === "advisory" ? "" : "⚠️ ") + escapeHtml(it.label) + "</li>"
+  ).join("");
+
+  // 緊急バナーとして上部に出る場合は熱中症の注記を混ぜない
+  const note = cls ? "" : HEAT_ALERT_NOTE;
+  return (
+    '<section class="card warn-card' + cls + '">' +
+      '<div class="warn-h">' + head + " ── " + escapeHtml(w.officeName) + "</div>" +
+      '<ul class="warn-list">' + items + "</ul>" +
+      link + note +
+    "</section>"
+  );
+}
+
+/* ---------------------------------------------------------------- 描画: ホーム */
+
+function renderHero() {
+  const el = document.getElementById("hero-home");
+  const p = state.place;
+
+  if (!p) {
+    el.innerHTML = heroHtml({
+      label: "位置情報を取得中…", sum: {}, desc: "取得中…",
+      strip: "現在地を調べています…",
+    });
+    return;
+  }
+
+  let label = p.name;
+  if (p.isCurrent) label = p.name === "現在地" ? "現在地" : "現在地・" + p.name;
+  else if (p.viaLast) label = p.name + "（前回の検索地点）";
+
+  const cfg = { label, pin: true, sum: (state.home && state.home.sum) || {} };
+
+  if (state.homeError) {
+    cfg.desc = "–";
+    cfg.strip = state.homeError;
+    cfg.stripMuted = true;
+  } else if (!state.home) {
+    cfg.desc = "取得中…";
+    cfg.strip = "予報を取得しています…";
+  } else {
+    // 現在地でない場合は理由と直す手段を1行で添える。比較への導線（CTA）は必ず残す。
+    if (state.geoState === "unsupported") {
+      cfg.notice = "この環境では現在地を取得できません";
+    } else if (state.geoState === "denied") {
+      cfg.notice = "位置情報が使えないため、この地点を表示しています";
+      cfg.retry = true;
+    } else if (state.geoState === "prompt") {
+      cfg.notice = "現在地の天気に切り替えられます";
+      cfg.retry = true;
+    }
+    cfg.cta = true;
+    cfg.agree = (state.home.chart && state.home.chart.agreement) || "";
+  }
+  el.innerHTML = heroHtml(cfg);
+}
+
+function renderFavs() {
+  const el = document.getElementById("fav-block");
+  const favs = state.favs;
+
+  const head =
+    '<div class="fav-head">' +
+      '<div class="fav-label">お気に入り</div>' +
+      (favs.length
+        ? '<button type="button" class="link-btn" data-action="toggle-edit">' +
+            (state.editing ? "完了" : "編集") + "</button>"
+        : "") +
+    "</div>";
+
+  let list;
+  if (!favs.length) {
+    list = '<div class="fav-empty">☆ を押して登録すると、ここに並びます</div>';
+  } else {
+    list = '<div class="fav-list">' + favs.map((f) => {
+      const d = state.favData[f.id] || { status: "loading" };
+      const s = d.sum || {};
+      let sub;
+      if (d.status === "loading") sub = "読み込み中…";
+      else if (d.status === "error") sub = "取得できませんでした";
+      else sub = s.desc + "　降水 " + (s.pop == null ? "–" : s.pop + "%");
+      const icon = d.status === "error" ? "⚠" : (s.icon || "…");
+
+      return (
+        '<div class="fav-row">' +
+          (state.editing
+            ? '<button type="button" class="fav-del" data-action="del-fav" data-id="' +
+              escapeHtml(f.id) + '" aria-label="' + escapeHtml(f.name) + ' を削除"><span>−</span></button>'
+            : "") +
+          '<button type="button" class="fav-open" data-action="open-fav" data-id="' + escapeHtml(f.id) + '">' +
+            '<div class="fav-icon" aria-hidden="true">' + icon + "</div>" +
+            '<div class="fav-body">' +
+              '<div class="fav-name-row"><div class="fav-name">' + escapeHtml(f.name) + "</div></div>" +
+              '<div class="fav-sub">' + escapeHtml(sub) + "</div>" +
+            "</div>" +
+            '<div class="fav-right">' +
+              '<div class="fav-temp">' + dash(s.temp) + "°</div>" +
+              '<div class="fav-mm"><span class="t-max">' + dash(s.max) +
+                '</span> / <span class="t-min">' + dash(s.min) + "</span></div>" +
+            "</div>" +
+          "</button>" +
+        "</div>"
+      );
+    }).join("") + "</div>";
+  }
+
+  el.innerHTML = head + list +
+    '<button type="button" class="add-btn" data-action="open-search">' +
+      '<span class="plus" aria-hidden="true">＋</span> 地点を追加</button>';
+}
+
+function renderCandidates() {
+  const status = document.getElementById("search-status");
+  const box = document.getElementById("candidates");
+
+  if (state.searching) {
+    status.textContent = "検索中…";
+    status.className = "search-note";
+    box.innerHTML = "";
+    return;
+  }
+  if (state.searchError) {
+    status.textContent = state.searchError;
+    status.className = "search-note is-error";
+    box.innerHTML = "";
+    return;
+  }
+  if (state.candidates && state.candidates.length === 0) {
+    status.textContent = "該当する地名が見つかりませんでした。";
+    status.className = "search-note";
+    box.innerHTML = "";
+    return;
+  }
+  status.textContent = "";
+  status.className = "search-note";
+
+  if (!state.candidates) { box.innerHTML = ""; return; }
+
+  box.innerHTML = state.candidates.map((c) => {
+    const on = isFav(c);
+    return (
+      '<div class="cand-item">' +
+        '<button type="button" class="cand-main" data-action="open-cand" data-id="' + escapeHtml(c.id) + '">' +
+          '<div class="cand-name">' + escapeHtml(c.name) + "</div>" +
+          '<div class="cand-sub">' + escapeHtml(c.sub) + "</div>" +
+        "</button>" +
+        '<button type="button" class="star-btn' + (on ? " is-on" : "") +
+          '" data-action="fav-cand" data-id="' + escapeHtml(c.id) + '" aria-label="' +
+          escapeHtml(c.name) + (on ? " をお気に入りから削除" : " をお気に入りに追加") + '">' +
+          (on ? "★" : "☆") +
+        "</button>" +
+      "</div>"
+    );
+  }).join("");
+}
+
+/* ---------------------------------------------------------------- 描画: 比較画面 */
+
+function chartCardHtml(ch) {
+  /*
+    preserveAspectRatio="none" で viewBox を描画ボックスに 1:1 で写像する。
+    既定の xMidYMid meet だとレターボックスが出て HTML オーバーレイの % 座標がずれるうえ、
+    幅なりの高さ（375px 端末で 79px）では5本の線が重なって判読できない。
+    非等方スケールの副作用は次で打ち消す:
+      - 線は vector-effect="non-scaling-stroke" で太さを固定
+      - 円（データ点）は歪むので SVG に置かず、オーバーレイの div として描く
+  */
+  const svgLines = ch.lines.map((l) =>
+    l.segs.map((pts) =>
+      '<polyline points="' + pts + '" fill="none" stroke="' + l.color +
+      '" stroke-width="' + l.w + '" stroke-linejoin="round" stroke-linecap="round"' +
+      ' vector-effect="non-scaling-stroke" opacity="' + l.o + '"></polyline>'
+    ).join("")
+  ).join("");
+
+  const svg =
+    '<svg viewBox="0 0 ' + VB_W + " " + VB_H + '" preserveAspectRatio="none"' +
+    ' role="img" aria-label="複数の予報ソースの最高気温を重ねた折れ線グラフ">' +
+      ch.grid.map((g) =>
+        '<line x1="' + PLOT_L + '" y1="' + n1(g.y) + '" x2="' + PLOT_R + '" y2="' + n1(g.y) +
+        '" stroke="#eef1f7" stroke-width="1" vector-effect="non-scaling-stroke"></line>').join("") +
+      ch.hot.map((h) =>
+        '<rect x="' + n1(h.x) + '" y="' + BAND_Y + '" width="' + n1(h.w) + '" height="' + BAND_H +
+        '" rx="12" fill="#fff4ec"></rect>').join("") +
+      '<path d="' + ch.band + '" fill="#2f6fed" opacity="0.10"></path>' +
+      svgLines +
+    "</svg>";
+
+  // 軸ラベルとデータ点は SVG <text>/<circle> ではなく HTML オーバーレイで描く
+  const overlay =
+    '<div class="chart-overlay" aria-hidden="true">' +
+      ch.grid.map((g) =>
+        '<span class="ov-y" style="top:' + n1((g.y / VB_H) * 100) + '%">' + escapeHtml(g.label) + "</span>").join("") +
+      ch.dots.map((d) =>
+        '<span class="ov-dot" style="left:' + n1((d.x / VB_W) * 100) + "%;top:" + n1((d.y / VB_H) * 100) +
+        "%;width:" + d.r * 2 + "px;height:" + d.r * 2 + "px;background:" + d.fill + '"></span>').join("") +
+      ch.xLabels.map((t) =>
+        '<span class="ov-x' + (t.diverge ? " is-diverge" : "") + '" style="left:' +
+        n1((t.x / VB_W) * 100) + '%">' + escapeHtml(t.label) + "</span>").join("") +
+    "</div>";
+
+  const chip = ch.divergeDays.length
+    ? '<div class="chart-chip">⚠ ' + escapeHtml(ch.divergeDays.join("・")) +
+      " は各社の予報が割れています（最大幅 " + ch.maxSpread.toFixed(1) + "°）</div>"
+    : "";
+
+  const thin = ch.sourceCount <= 2
+    ? '<div class="chart-note">一部のモデルのデータが取得できませんでした。</div>' : "";
+
+  const legend =
+    '<div class="legend">' +
+      legendItem("#2f6fed", "Open-Meteo（総合）", false) +
+      legendItem("#6f4ff0", "気象庁モデル", false) +
+      legendItem("#8fa3c4", "ECMWF ／ NOAA GFS ／ DWD ICON", true) +
+    "</div>";
+
+  return (
+    '<section class="card card-chart">' +
+      '<div class="chart-head">' +
+        '<div class="chart-title">最高気温の予報 ── ' + ch.sourceCount + "ソース重ね書き</div>" +
+        '<div class="chart-sub">帯＝各社のばらつき幅</div>' +
+      "</div>" +
+      chip +
+      '<div class="chart-wrap">' + svg + overlay + "</div>" +
+      thin + legend +
+    "</section>"
+  );
+
+  function legendItem(color, label, other) {
+    return '<div class="legend-item' + (other ? " is-other" : "") + '">' +
+      '<span class="legend-swatch" style="background:' + color + '"></span>' + escapeHtml(label) + "</div>";
+  }
+}
+
+function divergeCardHtml(ch) {
+  const rows = ch.divergeItems.map((d) =>
+    '<div class="dv-item">' +
+      '<div class="dv-day">' + escapeHtml(d.day) + "</div>" +
+      '<div class="dv-body">' +
+        '<div class="dv-text">' + escapeHtml(d.text) + "</div>" +
+        '<div class="dv-track"><div class="dv-fill" style="left:' + n1(d.left) +
+          "%;width:" + n1(d.width) + '%"></div></div>' +
+      "</div>" +
+    "</div>").join("");
+
+  const more = ch.extraDiverge
+    ? '<div class="dv-more">ほか ' + ch.extraDiverge + "日も予報が割れています</div>" : "";
+
+  return (
+    '<section class="card card-diverge">' +
+      '<div class="card-h is-warn">⚠ 意見が割れている予報</div>' +
+      '<div class="dv-list">' + rows + "</div>" + more +
+      '<div class="card-foot">3日以降の予報は各社の差が開きやすくなります。</div>' +
+    "</section>"
+  );
+}
+
+function agreeCardHtml(ch, badge) {
+  const rows = ch.agreeItems.length
+    ? ch.agreeItems.map((a) =>
+        '<div class="ag-row"><span class="ag-day">' + escapeHtml(a.day) +
+        '</span><span class="ag-text">' + escapeHtml(a.text) + "</span></div>").join("")
+    : '<div class="card-empty">ばらつきが小さい日はありませんでした。</div>';
+
+  return (
+    '<section class="card card-agree">' +
+      (badge ? '<div class="agree-badge">✓ 各社の予報に大きな差はありません</div>' : "") +
+      '<div class="card-h">✓ ' + ch.sourceCount + "社が一致している予報</div>" +
+      '<div class="ag-list">' + rows + "</div>" +
+      '<div class="card-foot">ばらつきが小さい日をまとめています。</div>' +
+    "</section>"
+  );
+}
+
+function sourcesHtml(ch) {
+  const rows = ch.sourceRows.map((s) =>
+    "<div>" +
+      '<div class="src-title"><span class="src-swatch" style="background:' + s.color + '"></span>' +
+        escapeHtml(s.title) + "</div>" +
+      '<div class="src-days">' + s.days.map((d) =>
+        '<div class="src-chip">' +
+          '<div class="src-day">' + escapeHtml(d.day) + "</div>" +
+          '<div class="src-icon" aria-hidden="true">' + d.icon + "</div>" +
+          '<div class="src-temp"><span class="t-max">' + escapeHtml(d.max) +
+            '</span> <span class="src-sep">/</span> <span class="t-min">' + escapeHtml(d.min) + "</span></div>" +
+          '<div class="src-pop">降水 ' + escapeHtml(d.pop) + "</div>" +
+        "</div>").join("") + "</div>" +
+    "</div>").join("");
+
+  return (
+    '<details class="sources" data-key="sources"' + (state.detailsOpen ? " open" : "") + ">" +
+      "<summary>ソース別の詳細を見る</summary>" +
+      '<div class="src-list">' + rows + "</div>" +
+    "</details>"
+  );
+}
+
+function renderDetail() {
+  const el = document.getElementById("view-detail");
+  const p = (state.detail && state.detail.place) || state.pending;
+  if (!p) { el.innerHTML = ""; return; }
+
+  const on = isFav(p);
+  const head =
+    '<div class="detail-head">' +
+      '<button type="button" class="btn-ghost" data-action="go-home">← ホーム</button>' +
+      '<h2 class="detail-name" id="detail-name" tabindex="-1">' + escapeHtml(p.name) + "</h2>" +
+      '<button type="button" class="btn-fav' + (on ? " is-on" : "") + '" data-action="toggle-fav">' +
+        (on ? "★ お気に入り登録済み" : "☆ お気に入りに追加") +
+      "</button>" +
+    "</div>";
+
+  const ch = state.detail && state.detail.chart;
+  const sum = (state.detail && state.detail.sum) || fallbackSummary(p);
+
+  /* --- ヒーロー --- */
+  let hero = "";
+  if (state.detailLoading) {
+    hero = heroHtml({
+      label: p.name, pin: !!p.isCurrent, wide: true,
+      sum: sum || {}, desc: sum ? undefined : "取得中…",
+      strip: "5つの予報を取得しています…",
+    });
+  } else if (state.detailError) {
+    // 概況が手元にあればヒーローは出す。無ければエラーカードだけにする。
+    hero = sum
+      ? heroHtml({
+          label: p.name, pin: !!p.isCurrent, wide: true, sum,
+          strip: "比較データを取得できませんでした", stripMuted: true,
+        })
+      : "";
+  } else if (ch) {
+    hero = heroHtml({
+      label: p.name, pin: !!p.isCurrent, wide: true, sum: sum || {},
+      tag: ch.sourceCount + "社の予報を比較中",
+      strip: (ch.calm ? "✓ " : "⚠ ") + ch.agreement,
+    });
+  }
+
+  /* --- 本体 --- */
+  let body = "";
+  if (state.detailLoading) {
+    body =
+      '<div class="card loading-card">' +
+        '<div class="spinner" aria-hidden="true"></div>5つの予報を取得しています…' +
+      "</div>";
+  } else if (state.detailError) {
+    body =
+      '<div class="card error-card">' + escapeHtml(state.detailError) +
+        '<div><button type="button" class="btn-ghost" data-action="retry-detail">再試行</button></div>' +
+      "</div>";
+  } else if (!ch) {
+    body = '<div class="card error-card">表示できる予報データがありませんでした。</div>';
+  } else {
+    const w = state.warning;
+    // 警報以上はグラフの上へ。注意報のみ・発表なしは従来どおり最下部。
+    const urgent = w && w.status === "active" && (w.level === "special" || w.level === "warn");
+    const hasDiverge = ch.divergeItems.length > 0;
+
+    body =
+      '<div class="detail-body">' +
+        (urgent ? warningCardHtml(w) : "") +
+        chartCardHtml(ch) +
+        (hasDiverge
+          ? '<div class="grid-2">' + divergeCardHtml(ch) + agreeCardHtml(ch, false) + "</div>"
+          : agreeCardHtml(ch, true)) +
+        sourcesHtml(ch) +
+        (!urgent && w ? warningCardHtml(w) : "") +
+      "</div>";
+  }
+
+  el.innerHTML = head + hero + body;
+}
+
+// 比較データが無くても、ホーム／お気に入りで取得済みの概況があればヒーローに出せる
+function fallbackSummary(p) {
+  if (state.place && samePlace(state.place, p) && state.home) return state.home.sum;
+  const d = state.favData[placeId(p.lat, p.lon)];
+  if (d && d.status === "ok") return d.sum;
+  return null;
+}
+
+/* ---------------------------------------------------------------- 描画: 入口 */
+
+function render() {
+  const home = document.getElementById("view-home");
+  const detail = document.getElementById("view-detail");
+  const panel = document.getElementById("search-panel");
+  const toggle = document.getElementById("btn-search-toggle");
+
+  home.classList.toggle("hidden", state.view !== "home");
+  detail.classList.toggle("hidden", state.view !== "detail");
+
+  panel.classList.toggle("hidden", !state.searchOpen);
+  toggle.setAttribute("aria-expanded", state.searchOpen ? "true" : "false");
+
+  if (state.view === "home") {
+    renderHero();
+    renderFavs();
+    renderCandidates();
+  } else {
+    renderDetail();
+  }
+  state.mounted = true;
+}
+
+/* ---------------------------------------------------------------- お気に入り */
+
+function isFav(p) {
+  return state.favs.some((f) => samePlace(f, p));
+}
+
+function toggleFav(p) {
+  if (isFav(p)) {
+    setState({ favs: state.favs.filter((f) => !samePlace(f, p)) });
+  } else {
+    const nf = {
+      id: placeId(p.lat, p.lon), name: p.name, lat: p.lat, lon: p.lon,
+      pref: p.pref || null, subpref: p.subpref || null,
+    };
+    setState({ favs: state.favs.concat([nf]) });
+    loadFavSummary(nf);
+  }
+  saveFavs(state.favs);
+}
+
+async function loadFavSummary(fav) {
+  setState({ favData: Object.assign({}, state.favData, { [fav.id]: { status: "loading" } }) });
+  try {
+    const raw = await fetchForecast(fav.lat, fav.lon, false);
+    // トークンでは守らない（各件独立）。解決時点でまだ存在するかだけ見る。
+    if (!state.favs.some((f) => f.id === fav.id)) return;
+    setState({
+      favData: Object.assign({}, state.favData, {
+        [fav.id]: { status: "ok", sum: summarize(raw, null) },
+      }),
+    });
+  } catch (e) {
+    if (!state.favs.some((f) => f.id === fav.id)) return;
+    setState({
+      favData: Object.assign({}, state.favData, { [fav.id]: { status: "error" } }),
+    });
+  }
+}
+
+/* ---------------------------------------------------------------- 現在地 */
+
+function setPlace(place) {
+  homeSeq++;
+  const seq = homeSeq;
+  setState({ place, home: null, homeError: "" });
+  loadHome(place, seq);
+  return seq;
+}
+
+// ホームだけは multi=true で取る。一致状況をその地点自身から算出するため、
+// また比較画面をこの地点から開いたときにキャッシュを再利用できるため。
+async function loadHome(place, seq) {
+  try {
+    const raw = await fetchForecast(place.lat, place.lon, true);
+    if (homeSeq !== seq) return;
+    setState({ home: { sum: summarize(raw, "best_match"), chart: buildChart(raw), raw } });
+  } catch (e) {
+    if (homeSeq !== seq) return;
+    setState({ homeError: describeError(e) });
+  }
+}
+
+function fallbackPlace() {
+  const last = loadLast();
+  // 既定の東京は「前回の検索地点」ではないので、そのラベルを付けない
+  const p = last
+    ? Object.assign({}, last, { isCurrent: false, viaLast: true })
+    : { name: "東京都 千代田区", lat: 35.6938, lon: 139.7536, pref: "東京都", isCurrent: false, viaLast: false };
+  setPlace(p);
+}
+
+function requestGeolocation() {
+  if (!navigator.geolocation || location.protocol === "file:") {
+    setState({ geoState: "unsupported" });
+    fallbackPlace();
+    return;
+  }
+  setState({ geoState: "locating" });
+  const originSeq = homeSeq;
+
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      // 待っている間にユーザーが地点を選んでいたら、その選択を上書きしない
+      if (homeSeq !== originSeq) return;
+      const lat = pos.coords.latitude, lon = pos.coords.longitude;
+      setState({ geoState: "ok" });
+      const seq = setPlace({ name: "現在地", lat, lon, isCurrent: true });
+
+      reverseGeocode(lat, lon).then((r) => {
+        if (homeSeq !== seq) return; // 別地点に切り替わっていたら破棄
+        setState({
+          place: Object.assign({}, state.place, {
+            name: r.name || "現在地", pref: r.pref, subpref: r.subpref,
+          }),
+        });
+      }).catch(() => { /* 地名が取れなくても気温は出せる */ });
+    },
+    () => {
+      if (homeSeq !== originSeq) return;
+      setState({ geoState: "denied" });
+      fallbackPlace();
+    },
+    { timeout: 8000, maximumAge: 600000 }
+  );
+}
+
+/*
+  iOS Safari では許可ダイアログの表示中に timeout が消化され、
+  ユーザーが許可しても成功コールバックが来ないことがある。
+  そのため permission が granted のときだけ自動取得し、prompt はボタン操作に委ねる。
+*/
+function resolveCurrentPlace() {
+  if (!navigator.geolocation || location.protocol === "file:") {
+    setState({ geoState: "unsupported" });
+    fallbackPlace();
+    return;
+  }
+  if (navigator.permissions && navigator.permissions.query) {
+    navigator.permissions.query({ name: "geolocation" }).then((res) => {
+      if (res.state === "granted") requestGeolocation();
+      else if (res.state === "denied") { setState({ geoState: "denied" }); fallbackPlace(); }
+      else { setState({ geoState: "prompt" }); fallbackPlace(); } // ボタン操作で明示的に要求する
+    }).catch(() => requestGeolocation());
+  } else {
+    requestGeolocation();
+  }
+}
+
+/* ---------------------------------------------------------------- 画面遷移 */
+
+async function openPlace(place) {
+  saveLast(place);
+  detailSeq++;
+  const seq = detailSeq;
+
+  state.pending = place;
+  setState({
+    view: "detail", searchOpen: false,
+    detail: null, detailLoading: true, detailError: "", warning: null,
+  });
+  document.title = place.name + " ─ 天気予報 比較";
+  try { history.pushState({ view: "detail" }, ""); } catch (e) { /* file:// でも壊さない */ }
+
+  // 都道府県が未解決なら1回だけ逆引きして解決し、お気に入りにも書き戻す
+  let pl = place;
+  if (!pl.pref) {
+    try {
+      const r = await reverseGeocode(pl.lat, pl.lon);
+      if (detailSeq !== seq) return;
+      pl = Object.assign({}, pl, { pref: r.pref, subpref: r.subpref });
+      state.pending = pl;
+      const i = state.favs.findIndex((f) => samePlace(f, pl));
+      if (i >= 0) {
+        state.favs[i] = Object.assign({}, state.favs[i], { pref: r.pref, subpref: r.subpref });
+        saveFavs(state.favs);
+      }
+    } catch (e) { /* 警報が出せないだけで予報は表示できる */ }
+  }
+
+  loadWarnings(pl, seq);
+
+  try {
+    const raw = await fetchForecast(pl.lat, pl.lon, true);
+    if (detailSeq !== seq) return;
+    const chart = buildChart(raw);
+    setState({
+      detail: { place: pl, raw, chart, sum: summarize(raw, "best_match") },
+      detailLoading: false,
+    });
+    announce(pl.name + "の予報を表示しました。" + (chart ? chart.agreement : ""));
+    const h = document.getElementById("detail-name");
+    if (h) h.focus();
+  } catch (e) {
+    if (detailSeq !== seq) return;
+    setState({ detailLoading: false, detailError: describeError(e) });
+  }
+}
+
+async function loadWarnings(place, seq) {
+  try {
+    const w = await fetchWarnings(place.pref, place.subpref);
+    if (detailSeq !== seq) return;
+    setState({ warning: w });
+  } catch (e) {
+    if (detailSeq !== seq) return;
+    setState({ warning: { status: "error" } });
+  }
+}
+
+function goHome() {
+  detailSeq++;
+  document.title = "天気予報 比較";
+  setState({ view: "home", detail: null, detailLoading: false, detailError: "", warning: null });
+}
+
+/* ---------------------------------------------------------------- 検索 */
+
+async function runSearch() {
+  const input = document.getElementById("q");
+  const q = input.value.trim();
+  if (!q) return;
+
+  searchSeq++;
+  const seq = searchSeq;
+  setState({ searching: true, searchError: "", candidates: null });
+
+  try {
+    const list = await geocode(q);
+    if (searchSeq !== seq) return;
+    setState({
+      searching: false,
+      candidates: (Array.isArray(list) ? list : []).map((x) => {
+        const parts = String(x.display_name || "").split(",").map((s) => s.trim());
+        return {
+          id: String(x.place_id),
+          name: parts[0] || x.name || "",
+          sub: parts.slice(1, 4).join(" ・ "),
+          lat: parseFloat(x.lat),
+          lon: parseFloat(x.lon),
+          pref: prefOf(x.address),
+          subpref: (x.address && x.address.subprovince) || null,
+        };
+      }).filter((c) => Number.isFinite(c.lat) && Number.isFinite(c.lon)),
+    });
+  } catch (e) {
+    if (searchSeq !== seq) return;
+    // 通信エラーを「該当なし」と表示しない
+    setState({ searching: false, candidates: null, searchError: describeError(e) });
+  }
+}
+
+/* ---------------------------------------------------------------- イベント */
+
+function onClick(e) {
+  const el = e.target.closest("[data-action]");
+  if (!el) return;
+  const action = el.getAttribute("data-action");
+  const id = el.getAttribute("data-id");
+
+  switch (action) {
+    case "open-search":
+      setState({ searchOpen: true });
+      setTimeout(() => { const q = document.getElementById("q"); if (q) q.focus(); }, 0);
+      break;
+    case "toggle-edit":
+      setState({ editing: !state.editing });
+      break;
+    case "open-current":
+      if (state.place) openPlace(state.place);
+      break;
+    case "retry-geo":
+      requestGeolocation();
+      break;
+    case "open-fav": {
+      const f = state.favs.find((x) => x.id === id);
+      if (f) openPlace(f);
+      break;
+    }
+    case "del-fav": {
+      const favs = state.favs.filter((x) => x.id !== id);
+      setState({ favs });
+      saveFavs(favs);
+      break;
+    }
+    case "open-cand": {
+      const c = (state.candidates || []).find((x) => x.id === id);
+      if (c) openPlace(c);
+      break;
+    }
+    case "fav-cand": {
+      const c = (state.candidates || []).find((x) => x.id === id);
+      if (c) toggleFav(c);
+      break;
+    }
+    case "go-home":
+      goHome();
+      break;
+    case "toggle-fav": {
+      const p = (state.detail && state.detail.place) || state.pending;
+      if (p) toggleFav(p);
+      break;
+    }
+    case "retry-detail": {
+      const p = (state.detail && state.detail.place) || state.pending;
+      if (p) openPlace(p);
+      break;
+    }
+  }
+}
+
+/* ---------------------------------------------------------------- 起動 */
+
+function init() {
+  const app = document.getElementById("app");
+
+  app.addEventListener("click", onClick);
+  // submit を拾わないとデフォルト送信でページがリロードし、state が全部消える
+  app.addEventListener("submit", (e) => { e.preventDefault(); runSearch(); });
+  // toggle はバブルしないので capture で拾う。ここで setState すると自分を作り直すので直接代入。
+  app.addEventListener("toggle", (e) => {
+    if (e.target && e.target.matches && e.target.matches('details[data-key="sources"]')) {
+      state.detailsOpen = e.target.open;
+    }
+  }, true);
+
+  document.getElementById("btn-search-toggle").addEventListener("click", () => {
+    const open = !state.searchOpen;
+    setState({ searchOpen: open });
+    if (open) setTimeout(() => { const q = document.getElementById("q"); if (q) q.focus(); }, 0);
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.searchOpen) {
+      setState({ searchOpen: false });
+      document.getElementById("btn-search-toggle").focus();
+    }
+  });
+
+  window.addEventListener("popstate", () => {
+    if (state.view === "detail") goHome();
+  });
+
+  if (location.protocol === "file:") {
+    document.getElementById("file-protocol-hint").classList.remove("hidden");
+  }
+
+  const favs = loadFavs();
+  setState({ favs });
+  favs.forEach(loadFavSummary);
+
+  resolveCurrentPlace();
+  render();
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", init);
+} else {
+  init();
+}

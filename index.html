@@ -1,89 +1,64 @@
 <!DOCTYPE html>
 <html lang="ja">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>天気予報 比較アプリ</title>
-<link rel="stylesheet" href="style.css">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light">
+  <title>天気予報 比較</title>
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header class="app-header">
-    <h1><span class="title-emoji" aria-hidden="true">🌤️</span> <span class="title-text">天気予報 比較アプリ</span></h1>
-    <p class="subtitle">地名を入力すると、複数の気象データソースの予報を並べて比較できます</p>
-  </header>
 
-  <main>
-    <form id="search-form" class="search-form" autocomplete="off">
-      <label for="place-input" class="sr-only">地名を入力して検索</label>
-      <div class="search-input-wrap">
-        <span class="search-icon" aria-hidden="true">🔍</span>
-        <input
-          type="text"
-          id="place-input"
-          placeholder="例: 新潟市、東京、札幌..."
-          required
-          aria-controls="candidates"
-          aria-expanded="false"
-        >
-        <button type="button" id="clear-input" class="clear-btn hidden" aria-label="入力をクリア">✕</button>
-      </div>
-      <button type="submit" id="search-btn">
-        <span class="btn-label">検索</span>
-        <span class="btn-spinner" aria-hidden="true"></span>
-      </button>
-    </form>
+<div id="app">
 
-    <div id="candidates" class="candidates hidden" aria-live="polite"></div>
+  <!-- ================= ホーム ================= -->
+  <section id="view-home" class="wrap wrap-home">
 
-    <div id="toolbar" class="toolbar hidden">
-      <div id="view-toggle" class="view-toggle">
-        <button type="button" class="view-btn active" data-view="daily" aria-pressed="true"><span aria-hidden="true">📅</span> 日ごと</button>
-        <button type="button" class="view-btn" data-view="hourly" aria-pressed="false"><span aria-hidden="true">🕐</span> 時間ごと</button>
-      </div>
+    <div class="home-head">
+      <h1 class="home-title">天気予報 比較</h1>
+      <button type="button" id="btn-search-toggle" class="icon-btn"
+              aria-label="地名を検索" aria-expanded="false" aria-controls="search-panel">🔍</button>
+    </div>
 
-      <div id="date-nav" class="date-nav">
-        <button type="button" id="nav-prev" class="nav-btn"><span aria-hidden="true">◀</span> 前へ</button>
-        <span id="date-nav-label" class="date-nav-label"></span>
-        <button type="button" id="nav-next" class="nav-btn">次へ <span aria-hidden="true">▶</span></button>
-      </div>
+    <!--
+      検索フォームは静的 DOM。render() は絶対にこの中の <form>/<input> を作り直さない。
+      作り直すと IME 変換中に入力が破棄され、日本語の地名が確定できなくなる。
+      差し替えてよいのは #search-status と #candidates の中身だけ。
+    -->
+    <div id="search-panel" class="search-panel hidden">
+      <form id="search-form" class="search-row" autocomplete="off">
+        <label class="sr-only" for="q">地名</label>
+        <input type="text" id="q" placeholder="地名を入力（例: 新潟市）" required
+               aria-controls="candidates">
+        <button type="submit" class="btn-primary">検索</button>
+      </form>
+      <div id="search-status" class="search-note"></div>
+      <div id="candidates" class="candidates"></div>
     </div>
 
     <p id="file-protocol-hint" class="hint hidden">
-      うまく検索結果が表示されない場合、お使いの環境のセキュリティ設定でローカルファイルからの通信が制限されている可能性があります。
-      その場合は同梱の <code>serve.ps1</code> をダブルクリックして起動し、表示される <code>http://localhost:8811/</code> を開いてください。
+      このページを <code>file://</code> で直接開いています。位置情報と一部の通信が使えません。
+      <code>ここをクリックして起動.bat</code> から <code>http://localhost:8811/</code> で開いてください。
     </p>
 
-    <details class="settings">
-      <summary>詳細設定（OpenWeatherMapを比較に追加する場合）</summary>
-      <div class="settings-body">
-        <label for="owm-key">OpenWeatherMap APIキー（任意・お手持ちのキーを入力）</label>
-        <input type="text" id="owm-key" placeholder="ご自身のAPIキーを入力（ブラウザのlocalStorageにのみ保存されます）">
-        <p class="hint">
-          APIキーはこの端末のブラウザ内にのみ保存され、外部には送信されません。
-          <a href="https://openweathermap.org/api" target="_blank" rel="noopener noreferrer">取得はこちら（OpenWeatherMap公式）</a>
-        </p>
-      </div>
-    </details>
+    <div class="home-body">
+      <div id="hero-home"></div>
+      <div id="fav-block"></div>
+    </div>
+  </section>
 
-    <div id="status" class="status hidden" aria-live="polite"></div>
+  <!-- ================= 比較（詳細） ================= -->
+  <section id="view-detail" class="wrap wrap-detail hidden"></section>
 
-    <h2 class="sr-only">比較結果</h2>
-    <section id="results" class="results"></section>
-  </main>
+</div>
 
-  <footer class="app-footer">
-    <p>
-      データ提供:
-      <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a>
-      (気象庁・ECMWF・NOAA GFS・DWD ICONなど複数モデルを利用),
-      <a href="https://www.jma.go.jp/" target="_blank" rel="noopener noreferrer">気象庁</a>,
-      地名検索: <a href="https://nominatim.openstreetmap.org/" target="_blank" rel="noopener noreferrer">OpenStreetMap Nominatim</a><br>
-      リンク（データ取得は行っていません）:
-      <a href="https://weathernews.jp/" target="_blank" rel="noopener noreferrer">ウェザーニュース</a>,
-      <a href="https://tenki.jp/" target="_blank" rel="noopener noreferrer">tenki.jp</a>
-    </p>
-  </footer>
+<div id="live" class="sr-only" aria-live="polite"></div>
 
-  <script src="script.js"></script>
+<footer class="app-footer">
+  データ提供: <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a>（気象庁・ECMWF・NOAA GFS・DWD ICON の各モデル）／
+  地名検索: <a href="https://nominatim.openstreetmap.org/" target="_blank" rel="noopener noreferrer">OpenStreetMap Nominatim</a>
+</footer>
+
+<script src="script.js"></script>
 </body>
 </html>
